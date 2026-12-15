@@ -212,7 +212,7 @@ by itself.`,
 }
 
 func init() {
-	rootCmd.AddCommand(deployCmd)
+	rootCmd.AddCommand(deployCmd, renderSystemShapeCmd)
 	deployCmd.AddCommand(
 		deployAteSystemCmd,
 		deployAteletCmd,

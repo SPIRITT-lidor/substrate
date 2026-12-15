@@ -354,6 +354,16 @@ func (e *Env) applyWithAPIServerEnvHash(ctx context.Context, manifest []byte) er
 	if err := stampAPIServerEnvHash(objs, hash); err != nil {
 		return err
 	}
+	if err := e.configureAPIServerManifest(objs); err != nil {
+		return err
+	}
+	if msg := sharedBootstrapOwnerWarning(e.Cfg.APIAuthzBootstrapOwners, e.Namespace()); msg != "" {
+		log.Warnf("%s", msg)
+	}
+	return e.Kube.Apply(ctx, objs)
+}
+
+func (e *Env) configureAPIServerManifest(objs []*unstructured.Unstructured) error {
 	if err := setAPIServerAuthzArgs(objs, e.Cfg.APIAuthzBootstrapOwners); err != nil {
 		return err
 	}
@@ -366,10 +376,7 @@ func (e *Env) applyWithAPIServerEnvHash(ctx context.Context, manifest []byte) er
 	if err := setAPIServerEgressAddressArg(objs, e.Cfg.DefaultEgressGatewayAddress); err != nil {
 		return err
 	}
-	if msg := sharedBootstrapOwnerWarning(e.Cfg.APIAuthzBootstrapOwners, e.Namespace()); msg != "" {
-		log.Warnf("%s", msg)
-	}
-	return e.Kube.Apply(ctx, objs)
+	return nil
 }
 
 // apiServerAuthzFlag is the ate-api-server flag setAPIServerAuthzArgs owns.

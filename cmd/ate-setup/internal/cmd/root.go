@@ -120,6 +120,10 @@ is present (skipped for --kind, and by NO_DEV_ENV=1).`,
 		resolved = nil
 		inputSubstrateVersion = ""
 
+		if cmd == renderSystemShapeCmd {
+			log.SetOutput(cmd.ErrOrStderr())
+		}
+
 		// Commands that touch neither config nor cluster (help, version,
 		// completion) opt out by way of not being run through this path.
 		// cmd.Flags() rather than the root's persistent set: cobra parses a
