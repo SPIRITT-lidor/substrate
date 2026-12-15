@@ -83,10 +83,13 @@ and the port the actor dialed: the `http` rules on the cleartext chain, the
 describes. On the MITM chain the connection's SNI and port must fall under an
 `https` rule first, which is the half of that rule the API evaluates at the
 ClientHello. The answer (`dev.ate.egress:dial`) picks the route, and there is
-only one today: the name that was policed, answered as `dev.ate.egress:host`,
-is resolved and dialed through `dynamic_forward_proxy`, with TLS
-re-originated to it on the TLS leg. There is no route without an answer, and
-no by-name route without the name.
+one checked-address dial path: the operator destination guard resolves the
+policed name once and returns `dev.ate.egress:address`. The request chain copies
+that literal into ORIGINAL_DST filter state. Every route requires the checked
+address; no cluster resolves the name again. TLS, client certificates and
+HTTP protocol options remain upstream's. Internal exceptions require an exact
+actor rule and an operator-listed host/port; the narrow TWS rule additionally
+pins its configured private gateway.
 
 The port a rule names, and the port the gateway dials, is the one the actor
 dialed, never a port in the request's `Host`. The outer chain shares the
@@ -103,8 +106,9 @@ egress-policy module reads the hash, fetches the rules from the thread-local
 store, and picks the chain: `egress_tls_mitm` under an `https`
 rule, `egress_passthrough` under a `tls_passthrough` rule, and `denied`, which
 matches no chain and closes the connection, when neither covers the SNI. The
-passthrough chain resolves the SNI and relays the bytes to it on the dialed
-port; the address the actor dialed plays no part (see
+passthrough chain authorizes and pins the resolved SNI with network ext_authz,
+then relays the actor's TLS to that address on the dialed port. It has no
+internal exceptions; the address the actor dialed plays no part (see
 `docs/guides/egress-traffic.md`).
 
 Identity on the request legs is `dev.ate.actor.identity`, the actor's SPIFFE
@@ -153,7 +157,8 @@ keys only the router's generated Envoy config reads, which stay in `xds.go`.
 | `dev.ate.egress:actor_uid` | egress | dynamic metadata: the CONNECT leg's answer, the actor UID the worker certificate carries |
 | `dev.ate.actor.uid` | egress | filter state: that UID, which the MITM leg mints the actor's client certificate for |
 | `dev.ate.egress:dial` | egress | dynamic metadata: a request leg's answer, `name`, which picks the route |
-| `dev.ate.egress:host` | egress | dynamic metadata: the name the request was decided on, which the forward proxy dials on the port the actor dialed |
+| `dev.ate.egress:host` | egress | dynamic metadata: the name the request was decided on |
+| `dev.ate.egress:address` | egress | dynamic metadata: the checked literal address and port copied into ORIGINAL_DST filter state |
 | `dev.ate.egress.filter_chain` | egress | filter state: the egress-policy module's verdict, which selects the inner filter chain |
 | `dev.ate.extproc.direction` | egress | selects the egress handler for dataplanes without Envoy filter chains |
 | `dev.ate.tunnel.{key,worker,actor,port}` | ingress | filter state: the routing decision carried into `actor_connect` (declared in `xds.go`) |

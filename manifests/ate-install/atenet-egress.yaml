@@ -179,7 +179,7 @@ data:
                       # the tunnel is handed to the MITM
                       # listener below, which terminates the tunnelled TLS and
                       # re-originates it. Sending it straight to
-                      # egress_forward_proxy here would be a raw TCP passthrough
+                      # egress_original_dst_tls here would be a raw TCP passthrough
                       # with no per-destination visibility at all.
                       cluster: mitm_internal
                       # Set request timeout to disabled (0) as CONNECT is a long-running stream.
@@ -445,19 +445,6 @@ data:
               - upgrade_type: websocket
               # Disable stream_idle_timeout as there is already an overall timeout in the outer tunnel in the HCM.
               stream_idle_timeout: 0s
-              # Tells a denied address (resolved_address_filter below) apart
-              # from a name that failed to resolve. Both are 503 otherwise.
-              local_reply_config: &address_denied_reply
-                mappers:
-                - filter:
-                    extension_filter:
-                      name: envoy.access_loggers.extension_filters.cel
-                      typed_config:
-                        "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter
-                        expression: "response.code_details.contains('address_denied')"
-                  status_code: 403
-                  body:
-                    inline_string: "egress gateway does not connect to loopback, link-local or metadata addresses\n"
               # This is the leg that knows where the traffic actually went.
               # REQUESTED_SERVER_NAME is the SNI the leaf was minted for and it
               # should equal the authority, which is what the routes resolve
@@ -522,8 +509,8 @@ data:
                   routes:
                   # There is no default route: the initial route lookup cannot
                   # match before ext_proc supplies dev.ate.egress:dial. Each
-                  # route also needs the answered name (dev.ate.egress:host);
-                  # without it the forward proxy would dial the Host's port.
+                  # route also needs the checked address (dev.ate.egress:address);
+                  # without it there is no authorized address to dial.
                   #
                   # WebSocket uses HTTP/1.1 only between the gateway and the
                   # origin. This route keeps Envoy's default 15s timeout, which
@@ -540,10 +527,10 @@ data:
                         path: [{ key: dial }]
                         value: { string_match: { exact: name } }
                       - filter: dev.ate.egress
-                        path: [{ key: host }]
+                        path: [{ key: address }]
                         value: { present_match: true }
                     route:
-                      cluster: egress_forward_proxy_websocket
+                      cluster: egress_original_dst_tls_websocket
                   # Native gRPC uses upstream ALPN to negotiate h2 and carry
                   # status in trailers.
                   - match:
@@ -557,10 +544,10 @@ data:
                         path: [{ key: dial }]
                         value: { string_match: { exact: name } }
                       - filter: dev.ate.egress
-                        path: [{ key: host }]
+                        path: [{ key: address }]
                         value: { present_match: true }
                     route:
-                      cluster: egress_forward_proxy_grpc
+                      cluster: egress_original_dst_tls_grpc
                       timeout: 0s
                   - match:
                       prefix: "/"
@@ -569,10 +556,10 @@ data:
                         path: [{ key: dial }]
                         value: { string_match: { exact: name } }
                       - filter: dev.ate.egress
-                        path: [{ key: host }]
+                        path: [{ key: address }]
                         value: { present_match: true }
                     route:
-                      cluster: egress_forward_proxy
+                      cluster: egress_original_dst_tls
                       # The route timeout runs until the response completes, which
                       # for SSE or long-poll is never, so 0.
                       timeout: 0s
@@ -617,18 +604,15 @@ data:
                     receiving_namespaces:
                       untyped:
                       - dev.ate.egress
-              # Envoy dials a port written in the Host unless the name to dial
-              # comes from filter state too, so the name the request was
-              # decided on goes there. Must stay after ext_proc.
+              # Pin the checked address after ext_proc; no second DNS lookup.
               - name: envoy.filters.http.set_filter_state
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.filters.http.set_filter_state.v3.Config
                   on_request_headers:
-                  - object_key: envoy.upstream.dynamic_host
-                    skip_if_empty: true
+                  - object_key: envoy.network.transport_socket.original_dst_address
                     format_string:
                       text_format_source:
-                        inline_string: "%DYNAMIC_METADATA(dev.ate.egress:host)%"
+                        inline_string: "%DYNAMIC_METADATA(dev.ate.egress:address)%"
                       omit_empty_values: true
                   # The client certificate the deciding rule selects, by SDS
                   # name. Hashable, so requests presenting different
@@ -645,57 +629,6 @@ data:
                         inline_string: "%DYNAMIC_METADATA(dev.ate.egress:client_cert)%"
                       omit_empty_values: true
               #ATE_MITM_EXTPROC_FILTER -- see the mitm_listener comment above.
-              # Resolves the route's name before the cluster dials it.
-              # allow_dynamic_host_from_filter_state makes it resolve
-              # envoy.upstream.dynamic_host on the port the actor dialed, the
-              # entry the cluster dials; without it, it resolves the Host as
-              # sent, and every port or spelling an actor puts there takes a
-              # slot in the DNS cache all actors share.
-              - name: envoy.filters.http.dynamic_forward_proxy
-                typed_config:
-                  "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
-                  allow_dynamic_host_from_filter_state: true
-                  # Every forward proxy filter and cluster below uses this
-                  # cache through the alias, and Envoy rejects two different
-                  # configs under one cache name.
-                  dns_cache_config: &egress_dns_cache
-                    name: egress_dns_cache
-                    # V4_ONLY resolves nothing on an IPv6-only cluster. ALL
-                    # returns both families and enables Happy Eyeballs, so
-                    # neither family is stranded.
-                    dns_lookup_family: ALL
-                    # The gateway never dials these, even for a "*" rule or a
-                    # name that resolves to them: loopback (this pod's admin
-                    # and ext_proc ports), link-local, unspecified, and the
-                    # cloud metadata servers. The filter also applies to IP
-                    # literals. A name that resolves only to these fails with
-                    # 503 (dns_resolution_failure{address_denied}).
-                    resolved_address_filter:
-                      ranges:
-                      - { address_prefix: 0.0.0.0, prefix_len: 8 }
-                      - { address_prefix: 127.0.0.0, prefix_len: 8 }
-                      - { address_prefix: 169.254.0.0, prefix_len: 16 }
-                      - { address_prefix: "::", prefix_len: 128 }
-                      - { address_prefix: "::1", prefix_len: 128 }
-                      - { address_prefix: "fe80::", prefix_len: 10 }
-                      # IPv4-mapped forms of the ranges above.
-                      - { address_prefix: "::ffff:0.0.0.0", prefix_len: 104 }
-                      - { address_prefix: "::ffff:127.0.0.0", prefix_len: 104 }
-                      - { address_prefix: "::ffff:169.254.0.0", prefix_len: 112 }
-                      # NAT64 well-known prefix (RFC 6052) forms of the ranges above.
-                      # 64:ff9b::169.254.0.0/112 (64:ff9b::a9fe:0/112) covers GKE's DNS64 metadata address.
-                      - { address_prefix: "64:ff9b::0.0.0.0", prefix_len: 104 }
-                      - { address_prefix: "64:ff9b::127.0.0.0", prefix_len: 104 }
-                      - { address_prefix: "64:ff9b::169.254.0.0", prefix_len: 112 }
-                      # IPv6 metadata servers.
-                      # GCE: https://cloud.google.com/compute/docs/metadata/querying-metadata
-                      - { address_prefix: "fd20:ce::254", prefix_len: 128 }
-                      # GKE gke-metadata-server listener.
-                      - { address_prefix: "fd20:ce::252", prefix_len: 128 }
-                      # AWS: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html
-                      - { address_prefix: "fd00:ec2::254", prefix_len: 128 }
-                      # EKS Pod Identity: https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html
-                      - { address_prefix: "fd00:ec2::23", prefix_len: 128 }
               - name: envoy.filters.http.router
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -753,7 +686,6 @@ data:
               upgrade_configs:
               - upgrade_type: websocket
               stream_idle_timeout: 0s
-              local_reply_config: *address_denied_reply
               access_log:
               - name: envoy.access_loggers.file
                 # Every actor request lands here, so log the ones that went
@@ -827,10 +759,10 @@ data:
                         path: [{ key: dial }]
                         value: { string_match: { exact: name } }
                       - filter: dev.ate.egress
-                        path: [{ key: host }]
+                        path: [{ key: address }]
                         value: { present_match: true }
                     route:
-                      cluster: egress_forward_proxy_cleartext
+                      cluster: egress_original_dst_cleartext
                       timeout: 0s
               http_filters:
               # Every request on this chain is authorized against the actor's
@@ -872,31 +804,17 @@ data:
                     receiving_namespaces:
                       untyped:
                       - dev.ate.egress
-              # Envoy dials a port written in the Host unless the name to dial
-              # comes from filter state too, so the name the request was
-              # decided on goes there. Must stay after ext_proc.
+              # Pin the checked address after ext_proc; no second DNS lookup.
               - name: envoy.filters.http.set_filter_state
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.filters.http.set_filter_state.v3.Config
                   on_request_headers:
-                  - object_key: envoy.upstream.dynamic_host
-                    skip_if_empty: true
+                  - object_key: envoy.network.transport_socket.original_dst_address
                     format_string:
                       text_format_source:
-                        inline_string: "%DYNAMIC_METADATA(dev.ate.egress:host)%"
+                        inline_string: "%DYNAMIC_METADATA(dev.ate.egress:address)%"
                       omit_empty_values: true
               #ATE_MITM_EXTPROC_FILTER -- Don't modify this line.
-              # Resolves the route's name before the cluster dials it.
-              # allow_dynamic_host_from_filter_state makes it resolve
-              # envoy.upstream.dynamic_host on the port the actor dialed, the
-              # entry the cluster dials; without it, it resolves the Host as
-              # sent, and every port or spelling an actor puts there takes a
-              # slot in the DNS cache all actors share.
-              - name: envoy.filters.http.dynamic_forward_proxy
-                typed_config:
-                  "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
-                  allow_dynamic_host_from_filter_state: true
-                  dns_cache_config: *egress_dns_cache
               - name: envoy.filters.http.router
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -908,17 +826,31 @@ data:
         # (docs/guides/egress-traffic.md).
         - name: egress_passthrough
           filters:
-          - name: envoy.filters.network.sni_dynamic_forward_proxy
+          - name: envoy.filters.network.ext_authz
             typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.network.sni_dynamic_forward_proxy.v3.FilterConfig
-              dns_cache_config: *egress_dns_cache
-              # Fallback when envoy.upstream.dynamic_port is absent; the CONNECT
-              # leg always sets it.
-              port_value: 443
+              "@type": type.googleapis.com/envoy.extensions.filters.network.ext_authz.v3.ExtAuthz
+              stat_prefix: egress_destination
+              transport_api_version: V3
+              grpc_service:
+                envoy_grpc: {cluster_name: ext_proc_server}
+                timeout: 5s
+              failure_mode_allow: false
+              include_tls_session: true
+          - name: envoy.filters.network.set_filter_state
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.network.set_filter_state.v3.Config
+              on_downstream_data:
+              - object_key: envoy.network.transport_socket.original_dst_address
+                format_string:
+                  text_format_source:
+                    inline_string: "%DYNAMIC_METADATA(envoy.filters.network.ext_authz:host)%:%FILTER_STATE(envoy.upstream.dynamic_port:PLAIN)%"
+                  omit_empty_values: true
           - name: envoy.filters.network.tcp_proxy
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
               stat_prefix: passthrough
+              upstream_connect_mode: ON_DOWNSTREAM_DATA
+              max_early_data_bytes: 65536
               cluster: egress_forward_proxy_passthrough
               access_log:
               - name: envoy.access_loggers.file
@@ -1125,10 +1057,10 @@ data:
                   socket_address:
                     address: 127.0.0.1
                     port_value: 50051
-      # The MITM leg's forward proxy. It dials the name the sidecar answered for
+      # The MITM leg's checked-address cluster. It dials the literal the sidecar answered for
       # the decrypted request, not the CONNECT authority, on the port the actor
       # dialed.
-      - name: egress_forward_proxy
+      - name: egress_original_dst_tls
         lb_policy: CLUSTER_PROVIDED
         connect_timeout: 5s
         # TCP_NOTSENT_LOWAT: accept writes only while fewer than 16 KiB wait
@@ -1150,11 +1082,7 @@ data:
             max_connections: 65536
             max_pending_requests: 65536
             max_requests: 65536
-        cluster_type:
-          name: envoy.clusters.dynamic_forward_proxy
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
-            dns_cache_config: *egress_dns_cache
+        type: ORIGINAL_DST
         # The MITM must not weaken upstream authentication. Envoy decrypted the
         # actor's TLS with a leaf of its own; it still sends the real SNI here
         # and still validates the real origin's certificate against the roots in
@@ -1247,10 +1175,10 @@ data:
                         # socket only when the filter state is set.
                         default_value: "client-cert/unset"
 
-      - name: egress_forward_proxy_grpc
+      - name: egress_original_dst_tls_grpc
         lb_policy: CLUSTER_PROVIDED
         connect_timeout: 5s
-        # TCP_NOTSENT_LOWAT, as on egress_forward_proxy.
+        # TCP_NOTSENT_LOWAT, as on egress_original_dst_tls.
         upstream_bind_config:
           socket_options:
           - description: TCP_NOTSENT_LOWAT
@@ -1258,7 +1186,7 @@ data:
             name: 25   # TCP_NOTSENT_LOWAT
             int_value: 16384
             state: STATE_PREBIND
-        # Sized like egress_forward_proxy. A streaming call counts toward
+        # Sized like egress_original_dst_tls. A streaming call counts toward
         # max_requests until it ends.
         circuit_breakers:
           thresholds:
@@ -1266,11 +1194,7 @@ data:
             max_connections: 65536
             max_pending_requests: 65536
             max_requests: 65536
-        cluster_type:
-          name: envoy.clusters.dynamic_forward_proxy
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
-            dns_cache_config: *egress_dns_cache
+        type: ORIGINAL_DST
         typed_extension_protocol_options:
           envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
             "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
@@ -1295,8 +1219,8 @@ data:
         transport_socket_matches: *client_cert_socket
 
       # The MITM leg's forward proxy for WebSocket handshakes. It is
-      # egress_forward_proxy limited to HTTP/1.1, so ALPN cannot select h2.
-      - name: egress_forward_proxy_websocket
+      # egress_original_dst_tls limited to HTTP/1.1, so ALPN cannot select h2.
+      - name: egress_original_dst_tls_websocket
         lb_policy: CLUSTER_PROVIDED
         connect_timeout: 5s
         # At most 65536 WebSockets can be open through one gateway pod. Past
@@ -1308,7 +1232,7 @@ data:
             max_connections: 65536
             max_pending_requests: 65536
             max_requests: 65536
-        # TCP_NOTSENT_LOWAT, as on egress_forward_proxy.
+        # TCP_NOTSENT_LOWAT, as on egress_original_dst_tls.
         upstream_bind_config:
           socket_options:
           - description: TCP_NOTSENT_LOWAT
@@ -1316,11 +1240,7 @@ data:
             name: 25   # TCP_NOTSENT_LOWAT
             int_value: 16384
             state: STATE_PREBIND
-        cluster_type:
-          name: envoy.clusters.dynamic_forward_proxy
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
-            dns_cache_config: *egress_dns_cache
+        type: ORIGINAL_DST
         typed_extension_protocol_options:
           envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
             "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
@@ -1343,18 +1263,16 @@ data:
         transport_socket_matcher: *client_cert_matcher
         transport_socket_matches: *client_cert_socket
 
-      # The cleartext chain's upstream. Identical to egress_forward_proxy but
+      # The cleartext chain's upstream. Identical to egress_original_dst_tls but
       # without the TLS transport socket: the actor sent plaintext and this
       # gateway does not upgrade it. Re-originating over TLS here would mean
       # answering a request the actor made in the clear with a connection it
       # never asked for and cannot see the peer of.
       #
-      # It shares egress_dns_cache with egress_forward_proxy -- same name, same
-      # config, so both legs resolve through one cache.
-      - name: egress_forward_proxy_cleartext
+      - name: egress_original_dst_cleartext
         lb_policy: CLUSTER_PROVIDED
         connect_timeout: 5s
-        # TCP_NOTSENT_LOWAT, as on egress_forward_proxy.
+        # TCP_NOTSENT_LOWAT, as on egress_original_dst_tls.
         upstream_bind_config:
           socket_options:
           - description: TCP_NOTSENT_LOWAT
@@ -1362,27 +1280,14 @@ data:
             name: 25   # TCP_NOTSENT_LOWAT
             int_value: 16384
             state: STATE_PREBIND
-        # Sized like egress_forward_proxy, for the same reason.
+        # Sized like egress_original_dst_tls, for the same reason.
         circuit_breakers:
           thresholds:
           - priority: DEFAULT
             max_connections: 65536
             max_pending_requests: 65536
             max_requests: 65536
-        cluster_type:
-          name: envoy.clusters.dynamic_forward_proxy
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
-            dns_cache_config: *egress_dns_cache
-            # Envoy refuses to build a dynamic forward proxy cluster without
-            # auto_sni and auto_san_validation unless this is set, because for
-            # the usual TLS case resolving the host from a header and then not
-            # validating against it is a real hole. There is no upstream TLS on
-            # this cluster, so there is no SNI to send and no SAN to check --
-            # the two settings it is asking for would be no-ops. Setting this
-            # on egress_forward_proxy, which does re-originate TLS, would be
-            # the hole it is named after.
-            allow_insecure_cluster_options: true
+        type: ORIGINAL_DST
         typed_extension_protocol_options:
           envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
             "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
@@ -1391,13 +1296,13 @@ data:
               http2_protocol_options: {}
 
       # The passthrough chain's upstream: the MITM leg's forward proxy on the
-      # same DNS cache, with no transport socket (the bytes are the actor's own
+      # checked address, with no transport socket (the bytes are the actor's own
       # TLS) and no HTTP options. Only egress_passthrough may dial it; nothing
       # else authorizes a raw dial by name.
       - name: egress_forward_proxy_passthrough
         lb_policy: CLUSTER_PROVIDED
         connect_timeout: 5s
-        # TCP_NOTSENT_LOWAT, as on egress_forward_proxy.
+        # TCP_NOTSENT_LOWAT, as on egress_original_dst_tls.
         upstream_bind_config:
           socket_options:
           - description: TCP_NOTSENT_LOWAT
@@ -1405,19 +1310,14 @@ data:
             name: 25   # TCP_NOTSENT_LOWAT
             int_value: 16384
             state: STATE_PREBIND
-        # Sized like egress_forward_proxy, for the same reason.
+        # Sized like egress_original_dst_tls, for the same reason.
         circuit_breakers:
           thresholds:
           - priority: DEFAULT
             max_connections: 65536
             max_pending_requests: 65536
             max_requests: 65536
-        cluster_type:
-          name: envoy.clusters.dynamic_forward_proxy
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
-            dns_cache_config: *egress_dns_cache
-
+        type: ORIGINAL_DST
       #ATE_MITM_EXTPROC_CLUSTER -- Don't modify this line.
   # SDS resource for the gateway serving cert. kubelet rotates the projected
   # volume by swapping its ..data symlink, which fires the watch and makes

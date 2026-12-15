@@ -43,8 +43,8 @@ const (
 // The request is decided on the Host it named and the port the actor dialed,
 // by the http rules on the cleartext leg and the https rules on the MITM leg,
 // where the connection's SNI must fall under an https rule too. An allowed
-// request is dialed by the name it was decided on, on the port the actor
-// dialed.
+// request is resolved and checked by the operator destination guard, then
+// dialed at that literal address on the port the actor dialed.
 //
 // A WebSocket handshake is decided like any other request. Policy and
 // credentials apply to the handshake only: the gateway does not read the
