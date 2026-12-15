@@ -21,11 +21,11 @@
       done
       docker version
       echo "E2E_PHASE dind_ready seconds=$(($(date +%s)-start)) rc=0"
-      mkdir -p _docker-tools _artifacts
-      cp "$(command -v docker)" _docker-tools/
+      mkdir -p bin/gitlab-docker-tools _artifacts
+      cp "$(command -v docker)" bin/gitlab-docker-tools/
       plugin=$(find /usr/local/libexec /usr/local/lib /usr/libexec /usr/lib -name docker-buildx -type f 2>/dev/null | head -1)
       test -n "$plugin"
-      cp "$plugin" _docker-tools/
+      cp "$plugin" bin/gitlab-docker-tools/
       start=$(date +%s)
       worker_image='golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f'
       docker pull "$worker_image"
@@ -54,8 +54,8 @@
       mkdir -p bin
       trap 'rc=$?; if ((rc)); then kubectl --context kind-kind get nodes,pods -A -o wide || true; fi' EXIT
       phase tools bash -euc '
-        install -m755 _docker-tools/docker /usr/local/bin/docker
-        install -Dm755 _docker-tools/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
+        install -m755 bin/gitlab-docker-tools/docker /usr/local/bin/docker
+        install -Dm755 bin/gitlab-docker-tools/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
         curl -fsSL --retry 3 --max-time 90 https://dl.k8s.io/release/v1.36.8/bin/linux/amd64/kubectl -o bin/kubectl
         curl -fsSL --retry 3 --max-time 30 https://dl.k8s.io/release/v1.36.8/bin/linux/amd64/kubectl.sha256 -o bin/kubectl.sha256
         printf "%s  bin/kubectl\n" "$(cat bin/kubectl.sha256)" | sha256sum -c -
@@ -64,9 +64,24 @@
         docker buildx version
       '
       phase nfs bash -euc '
-        if command -v modprobe >/dev/null; then modprobe nfs || true; modprobe nfsd || true; fi
-        grep -E "nfs" /proc/filesystems || true
-        grep -E "^nfs" /proc/modules || true
+        if ! grep -qw nfsd /proc/filesystems; then
+          apt-get -o Acquire::Retries=2 -qq update
+          apt-get -o Acquire::Retries=2 -qq install -y --no-install-recommends kmod jq
+          modprobe nfs || true
+          modprobe nfsd || true
+        fi
+        if ! grep -qw nfsd /proc/filesystems; then
+          # Ask the runner kernel to resolve the filesystem in this container.
+          probe=$(mktemp -d)
+          if mount -t nfsd nfsd "$probe"; then umount "$probe"; fi
+          rmdir "$probe"
+        fi
+        if [[ -r /proc/config.gz ]]; then zcat /proc/config.gz | grep -E "CONFIG_(NFSD|NFS_FS)[= ]" || true; fi
+        if ! grep -qw nfsd /proc/filesystems; then
+          echo "Stock CSI requires nfsd; not active after modprobe and a normal nfsd mount." >&2
+          exit 1
+        fi
+        grep -E "nfs" /proc/filesystems
       '
       export IP_FAMILY=ipv4 E2E_ATENET_DATAPLANE=envoy ATE_ATENET_DATAPLANE=envoy
       export ATE_CREDENTIAL_PROVIDER='{"name":"k8s.io"}' ATE_PREVIEW='' E2E_SANDBOX_CLASS=''
