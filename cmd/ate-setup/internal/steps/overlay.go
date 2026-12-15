@@ -34,6 +34,7 @@ import (
 
 	"go.ate.dev/substrate/cmd/ate-setup/internal/config"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/images"
+	"go.ate.dev/substrate/cmd/ate-setup/internal/kube"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kustomize"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/log"
 )
@@ -803,17 +804,70 @@ func (e *Env) applyAtenetEgress(ctx context.Context, providers []config.Credenti
 	if err != nil {
 		return err
 	}
+	// Only a ConfigMap change needs the restart: anything in the pod template
+	// rolls the pods by itself. A restart on every run cuts every connection
+	// the gateway carries, so it happens only when the configuration changed.
+	changed := false
+	if running {
+		if changed, err = e.configMapsChanged(ctx, manifests); err != nil {
+			return err
+		}
+	}
 
 	if err := e.Kube.ApplyBytes(ctx, manifests); err != nil {
 		return err
 	}
 
-	if running && (e.Cfg.AdditionalEgressExtprocService != "" || len(providers) > 0) {
+	if running && changed && (e.Cfg.AdditionalEgressExtprocService != "" || len(providers) > 0) {
 		if err := e.Kube.RolloutRestartDeployment(ctx, e.Namespace(), "atenet-egress", time.Now()); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// configMapsChanged reports whether applying manifests would change the data of
+// any ConfigMap they hold; a missing ConfigMap counts as a change.
+func (e *Env) configMapsChanged(ctx context.Context, manifests []byte) (bool, error) {
+	objs, err := kube.DecodeManifestBytes(manifests)
+	if err != nil {
+		return false, err
+	}
+	for _, obj := range objs {
+		if obj.GetKind() != "ConfigMap" {
+			continue
+		}
+		namespace := obj.GetNamespace()
+		if namespace == "" {
+			namespace = e.Namespace()
+		}
+		live, err := e.Kube.GetConfigMap(ctx, namespace, obj.GetName())
+		if err != nil {
+			return false, err
+		}
+		if live == nil {
+			return true, nil
+		}
+		want := map[string]string{}
+		if data, ok := obj.Object["data"].(map[string]any); ok {
+			for key, value := range data {
+				text, ok := value.(string)
+				if !ok {
+					return true, nil
+				}
+				want[key] = text
+			}
+		}
+		if len(want) != len(live.Data) {
+			return true, nil
+		}
+		for key, value := range want {
+			if current, ok := live.Data[key]; !ok || current != value {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // otelConfigPath returns the environment's ate-otel-config ConfigMap.
