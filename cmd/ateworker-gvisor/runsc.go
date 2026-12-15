@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -48,6 +49,9 @@ type runsc struct {
 	flags *flagStore
 	// enableCoreTags enables Linux core scheduling tags (--enable-core-tags).
 	enableCoreTags bool
+	// Only cold starts choose a CPU baseline. A restore takes its CPU
+	// features from the checkpoint, which runsc checks against the host.
+	portableCPUFeatures bool
 }
 
 // buildArgs constructs the runsc argument vector for command, appending
@@ -132,6 +136,9 @@ func (r *runsc) writeSpec(containerName string) error {
 		DurableVolumes: r.durableVolumes,
 		Size:           r.size,
 	})
+	if r.portableCPUFeatures {
+		setPortableCPUFeatures(spec, runtime.GOARCH)
+	}
 	return ocispec.Save(bundlePath, spec)
 }
 

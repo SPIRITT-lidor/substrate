@@ -728,14 +728,15 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 		return nil, err
 	}
 	rcmd := &runsc{
-		path:           req.GetRunscPath(),
-		actorUID:       req.GetActorUid(),
-		actorDirs:      req.GetActorDirs(),
-		size:           sizing.FromLimits(req.GetResources().GetLimits()),
-		durableVolumes: durableVolumeNames(req.GetSpec()),
-		containers:     req.GetSpec().GetContainers(),
-		flags:          s.flags,
-		enableCoreTags: s.enableCoreTags,
+		path:                req.GetRunscPath(),
+		actorUID:            req.GetActorUid(),
+		actorDirs:           req.GetActorDirs(),
+		size:                sizing.FromLimits(req.GetResources().GetLimits()),
+		durableVolumes:      durableVolumeNames(req.GetSpec()),
+		containers:          req.GetSpec().GetContainers(),
+		flags:               s.flags,
+		enableCoreTags:      s.enableCoreTags,
+		portableCPUFeatures: true,
 	}
 	var containersToDelete []string
 	defer func() {
