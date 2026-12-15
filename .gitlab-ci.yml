@@ -1,0 +1,6 @@
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "kind-e2e-probe" && ($CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api")'
+
+include:
+  - local: ci/kind-e2e.gitlab-ci.yml

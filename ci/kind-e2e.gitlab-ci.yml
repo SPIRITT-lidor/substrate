@@ -1,0 +1,121 @@
+.kind-e2e:
+  image: docker:28.5.2-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d
+  services:
+    - name: docker:28.5.2-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
+      alias: docker
+      command: ["--mtu=1400"]
+  tags: [saas-linux-large-amd64]
+  timeout: 110m
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+    HEALTHCHECK_TCP_PORT: "2375"
+    RUNNER_SCRIPT_TIMEOUT: 105m
+  script:
+    - |
+      set -eu
+      start=$(date +%s)
+      for i in $(seq 1 45); do
+        if docker info >/dev/null 2>&1; then break; fi
+        sleep 2
+      done
+      docker version
+      echo "E2E_PHASE dind_ready seconds=$(($(date +%s)-start)) rc=0"
+      mkdir -p _docker-tools _artifacts
+      cp "$(command -v docker)" _docker-tools/
+      plugin=$(find /usr/local/libexec /usr/local/lib /usr/libexec /usr/lib -name docker-buildx -type f 2>/dev/null | head -1)
+      test -n "$plugin"
+      cp "$plugin" _docker-tools/
+      start=$(date +%s)
+      worker_image='golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f'
+      docker pull "$worker_image"
+      echo "E2E_PHASE worker_pull seconds=$(($(date +%s)-start)) rc=0"
+      # Run beside dockerd so the stock loopback kind API and registry addresses work.
+      docker run --rm -i --privileged --network host \
+        --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+        --mount "type=bind,src=$CI_PROJECT_DIR,dst=$CI_PROJECT_DIR" \
+        -w "$CI_PROJECT_DIR" -e CI=true -e PROBE_LANE "$worker_image" bash -s <<'BASH'
+      set -Eeuo pipefail
+      phase() {
+        local label=$1 start rc=0
+        shift
+        start=$(date +%s)
+        printf 'E2E_PHASE_START %s at=%s\n' "$label" "$(date -u +%FT%TZ)"
+        set +e
+        "$@"
+        rc=$?
+        set -e
+        printf 'E2E_PHASE %s seconds=%s rc=%s\n' "$label" "$(($(date +%s)-start))" "$rc" | tee -a "$ARTIFACTS/phases.log"
+        return "$rc"
+      }
+      export ARTIFACTS="$PWD/_artifacts"
+      test -e .git
+      export KUBECONFIG="$PWD/bin/gitlab-kubeconfig"
+      mkdir -p bin
+      trap 'rc=$?; if ((rc)); then kubectl --context kind-kind get nodes,pods -A -o wide || true; fi' EXIT
+      phase tools bash -euc '
+        install -m755 _docker-tools/docker /usr/local/bin/docker
+        install -Dm755 _docker-tools/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
+        curl -fsSL --retry 3 --max-time 90 https://dl.k8s.io/release/v1.36.8/bin/linux/amd64/kubectl -o bin/kubectl
+        curl -fsSL --retry 3 --max-time 30 https://dl.k8s.io/release/v1.36.8/bin/linux/amd64/kubectl.sha256 -o bin/kubectl.sha256
+        printf "%s  bin/kubectl\n" "$(cat bin/kubectl.sha256)" | sha256sum -c -
+        install -m755 bin/kubectl /usr/local/bin/kubectl
+        go version; kubectl version --client; uname -a; nproc; free -m; df -h .; docker info --format "{{.Driver}} {{.CgroupVersion}} {{.KernelVersion}}"
+        docker buildx version
+      '
+      phase nfs bash -euc '
+        if command -v modprobe >/dev/null; then modprobe nfs || true; modprobe nfsd || true; fi
+        grep -E "nfs" /proc/filesystems || true
+        grep -E "^nfs" /proc/modules || true
+      '
+      export IP_FAMILY=ipv4 E2E_ATENET_DATAPLANE=envoy ATE_ATENET_DATAPLANE=envoy
+      export ATE_CREDENTIAL_PROVIDER='{"name":"k8s.io"}' ATE_PREVIEW='' E2E_SANDBOX_CLASS=''
+      export ATE_INGRESS_ALLOWED_SPIFFE_IDS=spiffe://cluster.local/ns/ate-e2e-router-client/sa/router-client
+      if [[ "$PROBE_LANE" == 'stock' ]]; then
+        printf '[registry."localhost:5001"]\n  http = true\n' > bin/gitlab-buildkitd.toml
+        phase buildx docker buildx create --name substrate-e2e --use --driver docker-container --driver-opt network=host --buildkitd-config bin/gitlab-buildkitd.toml
+        export ATE_INSTALL_E2E_TUNING=true E2E_EGRESS_UPSTREAM_CA_BUNDLE_CONFIGMAP=e2e-egress-roots E2E_PARALLELISM=8
+        export E2E_JUNIT_FILE="$ARTIFACTS/e2e-gvisor.xml"
+        phase cluster hack/create-kind-cluster.sh
+        phase control-plane go run ./cmd/ate-setup --kind deploy ate-system
+        phase csi-nfs go run ./cmd/ate-setup --kind setup csi nfs
+        phase demos bash -euc 'go run ./cmd/ate-setup --kind deploy demo counter; go run ./cmd/ate-setup --kind deploy demo egress'
+        phase egress-tls hack/setup-e2e-egress-tls-kind.sh
+        phase egress-ca-bundle hack/setup-e2e-egress-ca-bundle-kind.sh
+        suite_rc=0
+        phase suite hack/run-e2e-kind.sh -args --no-color --preview="$ATE_PREVIEW" || suite_rc=$?
+      else
+        export ATE_RECORD_DIR="$PWD/ate-records" E2E_ATE_SETUP_CONFIG="$PWD/new.yaml" E2E_ALLOW_CONTROLLER_POOL_ROLL=1
+        export E2E_JUNIT_FILE="$ARTIFACTS/e2e-upgrade-rc1-gvisor.xml"
+        phase old-checkout git clone -q --depth 1 --branch v1.0.0-rc.1 https://github.com/agent-substrate/substrate.git /tmp/substrate-old
+        test "$(git -C /tmp/substrate-old rev-parse HEAD)" = f86fde9dfb5424c8d16f613de80469bdbef06541
+        phase cluster hack/create-kind-cluster.sh
+        phase install-old bash -euc 'new=$PWD; cd /tmp/substrate-old; "$new/.github/scripts/upgrade-e2e/install-old.sh" gvisor'
+        suite_rc=0
+        phase suite .github/scripts/upgrade-e2e/run-suite.sh || suite_rc=$?
+      fi
+      verify_rc=0
+      phase verify go -C tools/junittool run . verify -manifest "$ARTIFACTS/expected-junit.txt" || verify_rc=$?
+      phase report go -C tools/junittool run . report "$ARTIFACTS" || true
+      if ((suite_rc)); then exit "$suite_rc"; fi
+      exit "$verify_rc"
+      BASH
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [_artifacts/]
+    reports:
+      junit: _artifacts/*.xml
+
+kind-e2e-gvisor:
+  extends: .kind-e2e
+  variables:
+    PROBE_LANE: stock
+
+kind-upgrade-e2e-gvisor:
+  extends: .kind-e2e
+  needs: [kind-e2e-gvisor]
+  when: manual
+  allow_failure: true
+  variables:
+    PROBE_LANE: upgrade
