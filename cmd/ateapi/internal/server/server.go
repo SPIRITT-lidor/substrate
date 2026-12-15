@@ -39,6 +39,8 @@ import (
 	"go.ate.dev/substrate/internal/localjwtauthority"
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/volume"
+	"go.ate.dev/substrate/pkg/client/clientset/versioned"
+	"go.ate.dev/substrate/pkg/client/informers/externalversions"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc"
@@ -64,6 +66,9 @@ type Config struct {
 	// KubeClient is the clientset for built-in Kubernetes resources, such as
 	// atelet pods.
 	KubeClient kubernetes.Interface
+	// AteClient, when set, lets a cold boot's no_capacity miss name the
+	// sandbox class of the WorkerPools it asked for.
+	AteClient versioned.Interface
 
 	// AteletNamespace is where the atelet pods run.
 	AteletNamespace string
@@ -125,8 +130,15 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 	ateletPodInformerFactory, ateletPodInformer := controlapi.AteletInformer(cfg.KubeClient, cfg.AteletNamespace)
 
 	ateletPodInformerFactory.Start(ctx.Done())
+	caches := requiredKubernetesCaches(ateletPodInformer)
+	var workerPools externalversions.SharedInformerFactory
+	if cfg.AteClient != nil {
+		workerPools = externalversions.NewSharedInformerFactory(cfg.AteClient, 0)
+		caches["WorkerPools"] = workerPools.Ate().V1().WorkerPools().Informer().HasSynced
+		workerPools.Start(ctx.Done())
+	}
 
-	if err := cachesync.WaitForCacheSync(startupCtx, cacheSyncTimeout, requiredKubernetesCaches(ateletPodInformer)); err != nil {
+	if err := cachesync.WaitForCacheSync(startupCtx, cacheSyncTimeout, caches); err != nil {
 		return nil, fmt.Errorf("syncing required Kubernetes caches: %w", err)
 	}
 
@@ -163,6 +175,9 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		cfg.SnapshotLocation,
 		cfg.PreviewGates,
 	)
+	if workerPools != nil {
+		controlSrv.SetWorkerPoolLister(workerPools.Ate().V1().WorkerPools().Lister().List)
+	}
 
 	methodGates, err := controlapi.PreviewMethodGates(ateapi.File_api_ateapi_v1_ateapi_proto.Services())
 	if err != nil {
