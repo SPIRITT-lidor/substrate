@@ -21,12 +21,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -34,8 +36,13 @@ import (
 	"go.ate.dev/substrate/internal/actorlock"
 	"go.ate.dev/substrate/internal/actorlog"
 	"go.ate.dev/substrate/internal/ateattr"
+	"go.ate.dev/substrate/internal/ateworker/actornet"
+	"go.ate.dev/substrate/internal/atunnel"
+	"go.ate.dev/substrate/internal/atunnel/egress"
+	"go.ate.dev/substrate/internal/atunnel/ingress"
 	"go.ate.dev/substrate/internal/ocispec"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/resources"
 )
 
 type fakeExitReader struct {
@@ -128,8 +135,15 @@ func TestContainerOutputEndedLogsExit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			s, hosted := exitService(&buf)
+			reporter := &fakeCrashReporter{reports: make(chan string, 1)}
+			s.crashReporter = reporter
 			liveSandbox(t, hosted)
-			s.containerOutputEnded(hosted, tc.rcmd, "app")
+			s.containerOutputEnded(hosted, tc.rcmd, "app", nil)
+			select {
+			case got := <-reporter.reports:
+				t.Fatalf("reported an ungated helper container: %q", got)
+			default:
+			}
 			var record map[string]any
 			if err := json.Unmarshal(buf.Bytes(), &record); err != nil {
 				t.Fatalf("log = %q, want one exit record: %v", buf.String(), err)
@@ -168,15 +182,46 @@ func TestContainerOutputEndedIgnores(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			s, hosted := exitService(&buf)
+			reporter := &fakeCrashReporter{reports: make(chan string, 1)}
+			s.crashReporter = reporter
 			if tc.setup != nil {
 				tc.setup(t, s, hosted)
 			}
-			s.containerOutputEnded(hosted, tc.rcmd, "app")
+			s.containerOutputEnded(hosted, tc.rcmd, "app", &containerCrashContext{})
+			select {
+			case got := <-reporter.reports:
+				t.Fatalf("reported an expected exit: %q", got)
+			default:
+			}
 			if buf.Len() != 0 {
 				t.Errorf("log = %q, want no record", buf.String())
 			}
 		})
 	}
+}
+
+func TestWorkerSIGTERMDoesNotReportAppCrash(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, hosted := exitService(io.Discard)
+		reporter := &fakeCrashReporter{reports: make(chan string, 1)}
+		s.crashReporter = reporter
+		hold := make(chan struct{})
+		rcmd := &fakeExitReader{status: containerStopped, code: 143, hold: hold}
+		go s.containerOutputEnded(hosted, rcmd, "app", &containerCrashContext{})
+		synctest.Wait()
+		if rcmd.running.Load() != 1 {
+			t.Fatal("container exit check did not reach runsc")
+		}
+		// The worker's SIGTERM handler starts shutdown before draining the app.
+		s.shuttingDown.Store(true)
+		close(hold)
+		synctest.Wait()
+		select {
+		case got := <-reporter.reports:
+			t.Fatalf("reported CRASHED during worker SIGTERM: %q", got)
+		default:
+		}
+	})
 }
 
 // recordWriter sends each record the logger writes on a channel.
@@ -196,7 +241,7 @@ func (w recordWriter) Write(p []byte) (int, error) {
 func TestStartContainerLogsOrder(t *testing.T) {
 	records := make(recordWriter, 2)
 	s, hosted := exitService(records)
-	pw, err := s.startContainerLogs(hosted, &fakeExitReader{status: containerStopped, code: 1}, "app")
+	pw, err := s.startContainerLogs(hosted, &fakeExitReader{status: containerStopped, code: 1}, "app", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +278,7 @@ func TestContainerExitChecksAreCapped(t *testing.T) {
 			hosted = append(hosted, h)
 		}
 		for _, h := range hosted {
-			go s.containerOutputEnded(h, rcmd, "app")
+			go s.containerOutputEnded(h, rcmd, "app", nil)
 		}
 		synctest.Wait()
 		if got := rcmd.running.Load(); got != containerExitChecks {
@@ -274,12 +319,12 @@ func TestContainerExitNotBlockedBySuspends(t *testing.T) {
 		}
 		// The output of each one's container ends.
 		for _, hosted := range suspending {
-			go s.containerOutputEnded(hosted, stopped, "app")
+			go s.containerOutputEnded(hosted, stopped, "app", nil)
 		}
 		synctest.Wait()
 
 		// A container of another actor exits. Nothing holds its lock.
-		go s.containerOutputEnded(crashed, stopped, "app")
+		go s.containerOutputEnded(crashed, stopped, "app", nil)
 		synctest.Wait()
 		if buf.Len() == 0 {
 			t.Errorf("no exit record while %d other actors are in a checkpoint; exit-check slots held = %d", containerExitChecks, len(s.exitChecks))
@@ -301,7 +346,7 @@ func TestContainerExitChecksAgainUnderLock(t *testing.T) {
 		if !s.locks.Lock(context.Background(), testActor.UID) {
 			t.Fatal("cannot take the actor's lock")
 		}
-		go s.containerOutputEnded(hosted, &fakeExitReader{status: containerStopped}, "app")
+		go s.containerOutputEnded(hosted, &fakeExitReader{status: containerStopped}, "app", &containerCrashContext{})
 		synctest.Wait()
 		hosted.stopping.Store(true)
 		s.locks.Unlock(testActor.UID)
@@ -352,5 +397,124 @@ func TestCmdExitCode(t *testing.T) {
 		if _, err := r.cmdExitCode(context.Background(), "app"); err == nil {
 			t.Errorf("cmdExitCode took %s", name)
 		}
+	}
+}
+
+// An application process can die without taking the sandbox with it. Drive the
+// upstream output-ended detector, not watchSandbox, through a real pipe EOF.
+func TestApplicationExitIsReportedWhileSandboxLives(t *testing.T) {
+	testApplicationExitWhileSandboxLives(t, syscall.SIGKILL, 137)
+}
+
+func TestApplicationSIGTERMIsReportedWhileSandboxLives(t *testing.T) {
+	testApplicationExitWhileSandboxLives(t, syscall.SIGTERM, 143)
+}
+
+type unlockedCrashReporter struct {
+	s       *AteWorkerService
+	reports chan string
+}
+
+func (r *unlockedCrashReporter) ReportCrashed(ctx context.Context, actor resources.ActorAttribution, message string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if !r.s.locks.Lock(ctx, actor.UID) {
+		return errors.New("crash report called under the actor lock")
+	}
+	r.s.locks.Unlock(actor.UID)
+	r.reports <- message
+	return nil
+}
+
+func testApplicationExitWhileSandboxLives(t *testing.T, signal syscall.Signal, code int) {
+	t.Helper()
+	actorDirs := &ateworkerpb.ActorDirs{RootDir: t.TempDir()}
+	sandbox := exec.Command("sleep", "60")
+	if err := sandbox.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sandbox.Process.Kill(); _ = sandbox.Wait() })
+	if err := os.MkdirAll(pidFileDir(actorDirs), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(runscStateDir(actorDirs), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pidFilePath(actorDirs, ocispec.SandboxID), []byte(strconv.Itoa(sandbox.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runscPath := filepath.Join(t.TempDir(), "runsc")
+	script := fmt.Sprintf(`#!/bin/sh
+case "$3" in
+  state) printf '{"status":"stopped"}\n' ;;
+  wait)  printf '{"exitStatus":%d}\n' ;;
+  kill|delete) ;;
+  *) exit 1 ;;
+esac
+`, code)
+	if err := os.WriteFile(runscPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tunnel := &atunnel.Tunnel{Ingress: &ingress.Server{}, Egress: &egress.Proxy{}}
+	rc := &runsc{path: runscPath, actorDirs: actorDirs, flags: &flagStore{cfg: &flagConfig{}}}
+	s := NewService(tunnel, actorlog.NewActorLogger(io.Discard, false), 1, rc.flags, "boot", actornet.IPv4)
+	reporter := &unlockedCrashReporter{s: s, reports: make(chan string, 1)}
+	s.crashReporter = reporter
+	hosted, _, err := s.admitActor(resources.ActorAttribution{UID: "actor-a"}, "activation-a", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.unhostActor(context.Background(), hosted.attribution.UID) })
+	s.pinSandbox(t.Context(), hosted, actorDirs)
+	if hosted.sandbox == nil {
+		t.Fatal("sandbox was not pinned")
+	}
+	containers := []*ateworkerpb.Container{{Name: "app", WakeupProbe: &ateworkerpb.WakeupProbe{}}}
+	s.watchSandbox(t.Context(), hosted, runscPath, actorDirs, containers)
+	pipe, err := s.startContainerLogs(hosted, rc, "app", &containerCrashContext{runsc: rc, containers: containers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := exec.Command("sleep", "60")
+	app.Stdout, app.Stderr = pipe, pipe
+	if err := app.Start(); err != nil {
+		_ = pipe.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Process.Kill(); _ = app.Wait() })
+	_ = pipe.Close()
+	if err := app.Process.Signal(signal); err != nil {
+		t.Fatal(err)
+	}
+	_ = app.Wait()
+	if status := app.ProcessState.Sys().(syscall.WaitStatus); !status.Signaled() || status.Signal() != signal {
+		t.Fatalf("application status = %v, want signal %v", status, signal)
+	}
+	select {
+	case got := <-reporter.reports:
+		if want := fmt.Sprintf("gVisor application container %q exited (status %d)", "app", code); got != want {
+			t.Fatalf("report = %q, want %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not report application exit while the sandbox lived with the actor lock released")
+	}
+	if err := sandbox.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("sandbox did not survive the process exit: %v", err)
+	}
+	if s.lookupActor(hosted.attribution.UID) != nil {
+		t.Fatal("crashed activation is still hosted")
+	}
+}
+
+func TestApplicationExitWithoutCodeIsNotReported(t *testing.T) {
+	s, hosted := exitService(io.Discard)
+	liveSandbox(t, hosted)
+	reporter := &fakeCrashReporter{reports: make(chan string, 1)}
+	s.crashReporter = reporter
+	s.containerOutputEnded(hosted, &fakeExitReader{status: containerStopped, waitErr: errors.New("no code")}, "app", &containerCrashContext{})
+	select {
+	case got := <-reporter.reports:
+		t.Fatalf("reported application without a confirmed exit code: %q", got)
+	default:
 	}
 }
