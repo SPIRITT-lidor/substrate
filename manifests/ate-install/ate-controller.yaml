@@ -114,6 +114,8 @@ spec:
             drop:
             - ALL
         env:
+        - name: OTEL_METRICS_EXPORTER
+          value: prometheus
         - name: POD_NAME
           valueFrom:
             fieldRef:
