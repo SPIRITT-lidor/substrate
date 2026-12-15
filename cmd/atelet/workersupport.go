@@ -36,6 +36,8 @@ type workerSupportServer struct {
 	ateletpb.UnimplementedWorkerSupportServer
 	workers ateapi.WorkerServiceClient
 	control ateapi.ControlClient
+	// SPIRITT: refuses registration until the application images are on the node.
+	preloadReady func() bool
 }
 
 func (b *workerSupportServer) MintActorCertificate(ctx context.Context, req *ateletpb.MintActorCertificateRequest) (*ateletpb.MintActorCertificateResponse, error) {
@@ -142,6 +144,9 @@ func (s *workerSupportServer) RegisterWorker(ctx context.Context, req *ateletpb.
 	// unauthenticated caller learns nothing but Unauthenticated.
 	if errs := apivalidation.ValidateRegisterWorkerRequest(ctx, req); len(errs) > 0 {
 		return nil, resources.ToGRPCStatusError(errs)
+	}
+	if s.preloadReady != nil && !s.preloadReady() {
+		return nil, status.Error(codes.Unavailable, "application images are not prepared on this node")
 	}
 	if _, err := s.workers.RegisterWorker(ctx, &ateapi.RegisterWorkerRequest{
 		// Workers are global-scoped and named by their pod UID.

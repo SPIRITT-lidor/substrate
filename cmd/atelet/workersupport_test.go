@@ -712,3 +712,26 @@ func TestReportActorCrashedRequiresACertificate(t *testing.T) {
 		t.Errorf("unauthenticated report was still forwarded: %v", workers.gotCrashed)
 	}
 }
+
+// SPIRITT: a worker on a node whose application images are not pinned yet is
+// refused, and its capacity never reaches the control plane.
+func TestPreloadWorkerAdmission(t *testing.T) {
+	workers := &fakeWorkerService{}
+	ready := false
+	svc := &workerSupportServer{workers: workers, preloadReady: func() bool { return ready }}
+	req := &ateletpb.RegisterWorkerRequest{Epoch: 3, Ips: []string{"10.0.0.1"}, Capacity: &ateletpb.WorkerResources{Actors: 1}}
+	ctx := workerContext(t, "pod-a")
+	if _, err := svc.RegisterWorker(ctx, req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("cold worker admitted: %v", err)
+	}
+	if len(workers.got) != 0 {
+		t.Fatal("cold capacity forwarded")
+	}
+	ready = true
+	if _, err := svc.RegisterWorker(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if len(workers.got) != 1 {
+		t.Fatal("ready capacity not forwarded")
+	}
+}

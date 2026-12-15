@@ -515,6 +515,12 @@ func main() {
 		// Without the syncer no runtime is ever indexed, so no actor could run.
 		serverboot.Fatal(ctx, "Failed to start the worker sandbox runtimes syncer", err)
 	}
+	// SPIRITT: pin the operator-listed application images and gate worker
+	// registration on them (application_prewarm.go).
+	applications, err := startApplicationPreload(ctx, ateFactory.Ate().V1().SandboxConfigs(), imageCache, preloadReporter(k8sClient))
+	if err != nil {
+		serverboot.Fatal(ctx, "Failed to start application image preload", err)
+	}
 	// Start after the informers are registered: a factory only runs
 	// informers that exist when Start is called.
 	ateFactory.Start(stopCh)
@@ -539,8 +545,9 @@ func main() {
 	workerFacingSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(workerFacingTLS)))
 
 	ateletpb.RegisterWorkerSupportServer(workerFacingSrv, &workerSupportServer{
-		workers: workerService,
-		control: ateapi.NewControlClient(ateapiConn),
+		workers:      workerService,
+		control:      ateapi.NewControlClient(ateapiConn),
+		preloadReady: applications.applicationsReady,
 	})
 	go func() {
 		if err := workerFacingSrv.Serve(workerFacingLis); err != nil {
