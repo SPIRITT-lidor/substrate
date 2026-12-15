@@ -123,3 +123,85 @@ func TestNewHandlerDefaultsToPublicOnly(t *testing.T) {
 		t.Fatal("destination guard disabled by default")
 	}
 }
+
+func TestTWSGatewayPinsOnlyItsAPIKeycloakAndWorkspaceHosts(t *testing.T) {
+	vip := netip.MustParseAddr("10.12.223.12")
+	prod := netip.MustParseAddr("10.2.223.151")
+	p := DestinationPolicy{TWSGatewayIP: vip}
+	for _, tc := range []struct {
+		host  string
+		port  uint16
+		exact bool
+		ips   []netip.Addr
+		allow bool
+	}{
+		{"tws.preview-test.spiritt.io", 443, true, []netip.Addr{vip}, true},
+		{"kc-tws.preview-test.spiritt.io", 443, true, []netip.Addr{vip}, true},
+		{"012345abcf.tws.preview-test.spiritt.io", 443, true, []netip.Addr{vip}, true},
+		{"012345abcf.tws.preview-test.spiritt.io", 443, false, []netip.Addr{vip}, false},
+		{"twss.preview-test.spiritt.io", 443, true, []netip.Addr{vip}, false},
+		{"gate.preview-test.spiritt.io", 443, true, []netip.Addr{vip}, false},
+		{"foo.012345abcf.tws.preview-test.spiritt.io", 443, true, []netip.Addr{vip}, false},
+		{"g12345abcf.tws.preview-test.spiritt.io", 443, true, []netip.Addr{vip}, false},
+		{"tws.preview-test.spiritt.io", 80, true, []netip.Addr{vip}, false},
+		{"tws.preview-test.spiritt.io", 443, true, []netip.Addr{vip, prod}, false},
+		{"tws.preview-test.spiritt.io", 443, true, []netip.Addr{prod}, false},
+	} {
+		_, err := p.selectAddress(tc.host, tc.port, tc.exact, tc.ips)
+		if (err == nil) != tc.allow {
+			t.Errorf("selectAddress(%q, %d, %t, %v) err=%v, allow=%t", tc.host, tc.port, tc.exact, tc.ips, err, tc.allow)
+		}
+	}
+}
+
+func TestTWSWildcardRequiresItsOwnHTTPSRuleAndPinsEveryAnswer(t *testing.T) {
+	p := DestinationPolicy{TWSGatewayIP: netip.MustParseAddr("10.12.223.12")}
+	vip := p.TWSGatewayIP
+	public := netip.MustParseAddr("8.8.8.8")
+	prod := netip.MustParseAddr("10.2.223.151")
+	workspace := "012345abcf.tws.preview-test.spiritt.io"
+	for _, tc := range []struct {
+		name, pattern, host string
+		port                uint16
+		rulePorts           []int32
+		ips                 []netip.Addr
+		allow               bool
+	}{
+		{"one label", "*.tws.preview-test.spiritt.io", workspace, 443, nil, []netip.Addr{vip, vip}, true},
+		{"public answer", "*.tws.preview-test.spiritt.io", workspace, 443, nil, []netip.Addr{public, vip}, false},
+		{"mixed private answers", "*.tws.preview-test.spiritt.io", workspace, 443, nil, []netip.Addr{vip, prod}, false},
+		{"sibling host", "*.tws.preview-test.spiritt.io", "gate.preview-test.spiritt.io", 443, nil, []netip.Addr{vip}, false},
+		{"apex", "*.tws.preview-test.spiritt.io", "tws.preview-test.spiritt.io", 443, nil, []netip.Addr{vip}, false},
+		{"nested label", "*.tws.preview-test.spiritt.io", "x." + workspace, 443, nil, []netip.Addr{vip}, false},
+		{"not a workspace", "*.tws.preview-test.spiritt.io", "not-a-workspace.tws.preview-test.spiritt.io", 443, nil, []netip.Addr{vip}, false},
+		{"suffix confusion", "*.tws.preview-test.spiritt.io", workspace + ".example.com", 443, nil, []netip.Addr{public}, false},
+		{"global wildcard", "*", workspace, 443, nil, []netip.Addr{vip}, false},
+		{"other preview wildcard", "*.preview-test.spiritt.io", "tws.preview-test.spiritt.io", 443, nil, []netip.Addr{vip}, false},
+		{"other port", "*.tws.preview-test.spiritt.io", workspace, 8443, []int32{8443}, []netip.Addr{vip}, false},
+		{"mixed ports", "*.tws.preview-test.spiritt.io", workspace, 443, []int32{443, 8443}, []netip.Addr{vip}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			https := &ateapi.HttpsRule{Hostnames: []string{tc.pattern}}
+			if tc.rulePorts != nil {
+				https.Ports = &ateapi.Ports{Numbers: tc.rulePorts}
+			}
+			policy, errs := egresspolicy.Compile(&ateapi.EgressPolicy{Rules: []*ateapi.EgressRule{{Https: https}}})
+			if len(errs) != 0 {
+				t.Fatal(errs)
+			}
+			dest := egresspolicy.Destination{Hostname: tc.host, Port: tc.port}
+			decision := policy.EvaluateRequest(dest, true)
+			if !decision.Allowed {
+				if tc.allow {
+					t.Fatal("caller rule refused the workspace")
+				}
+				return
+			}
+			address, err := p.selectAddress(tc.host, tc.port, policy.ExactRequestRule(decision.RuleIndex, dest.Hostname), tc.ips,
+				policy.HTTPSWildcardRequestRule(decision.RuleIndex, "*."+twsDomain, dest))
+			if tc.allow && (err != nil || address != "10.12.223.12:443") || !tc.allow && err == nil {
+				t.Fatalf("address=%q, err=%v, want allowed=%t", address, err, tc.allow)
+			}
+		})
+	}
+}

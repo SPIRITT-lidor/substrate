@@ -126,7 +126,9 @@ func (h *Handler) handleRequest(ctx context.Context, md *extproc.RequestMetadata
 	}
 	address := ""
 	if h.destinations != nil {
-		address, err = h.destinations.resolve(ctx, dest, policy.ExactRequestRule(decision.RuleIndex, dest.Hostname))
+		exact := policy.ExactRequestRule(decision.RuleIndex, dest.Hostname)
+		twsWildcard := decrypted && policy.HTTPSWildcardRequestRule(decision.RuleIndex, "*."+twsDomain, dest)
+		address, err = h.destinations.resolve(ctx, dest, exact, twsWildcard)
 		if err != nil {
 			slog.WarnContext(ctx, "egress denied: destination is not public or explicitly permitted", attrs(decision)...)
 			return extproc.Result{}, extproc.WrapReqError(envoy_type.StatusCode_Forbidden, err, deniedBody)

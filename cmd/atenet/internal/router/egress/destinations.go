@@ -35,6 +35,7 @@ import (
 // An internal exception needs both an exact actor rule and this exact host/port.
 // TLS passthrough has no internal exceptions.
 type DestinationPolicy struct {
+	TWSGatewayIP    netip.Addr             `json:"tws_gateway_ip"`
 	Internal        []InternalDestination  `json:"internal"`
 	DeniedCIDRs     []string               `json:"denied_cidrs"`
 	CredentialPaths []CredentialPathPolicy `json:"credential_paths"`
@@ -57,6 +58,9 @@ func (h *Handler) ConfigureDestinations(path string) error {
 		if err := json.Unmarshal(data, p); err != nil {
 			return err
 		}
+	}
+	if p.TWSGatewayIP.IsValid() && (permanentlyDenied(p.TWSGatewayIP) || !p.TWSGatewayIP.IsPrivate()) {
+		return fmt.Errorf("tws_gateway_ip must name a private gateway")
 	}
 	for _, raw := range p.DeniedCIDRs {
 		cidr, err := netip.ParsePrefix(raw)
@@ -126,8 +130,42 @@ func (p *DestinationPolicy) public(ip netip.Addr) bool {
 	}
 	return true
 }
-func (p *DestinationPolicy) internalAllowed(host string, port uint16, exact bool) bool {
-	if !exact || metadataHost(host) {
+
+const twsDomain = "tws.preview-test.spiritt.io"
+
+func (p *DestinationPolicy) twsAddress(host string, port uint16, exact bool, twsWildcard ...bool) netip.Addr {
+	if port != 443 || !p.TWSGatewayIP.IsValid() {
+		return netip.Addr{}
+	}
+	if host == twsDomain || host == "kc-"+twsDomain {
+		if exact {
+			return p.TWSGatewayIP.Unmap()
+		}
+		return netip.Addr{}
+	}
+	if !exact && (len(twsWildcard) == 0 || !twsWildcard[0]) {
+		return netip.Addr{}
+	}
+	label, found := strings.CutSuffix(host, "."+twsDomain)
+	if !found || len(label) != 10 {
+		return netip.Addr{}
+	}
+	for _, c := range label {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return netip.Addr{}
+		}
+	}
+	return p.TWSGatewayIP.Unmap()
+}
+
+func (p *DestinationPolicy) internalAllowed(host string, port uint16, exact bool, twsWildcard ...bool) bool {
+	if metadataHost(host) {
+		return false
+	}
+	if p.twsAddress(host, port, exact, twsWildcard...).IsValid() {
+		return true
+	}
+	if !exact {
 		return false
 	}
 	for _, d := range p.Internal {
@@ -140,20 +178,21 @@ func (p *DestinationPolicy) internalAllowed(host string, port uint16, exact bool
 
 // selectAddress checks every answer, then returns a literal that Envoy dials
 // without another lookup. Rebinding and mixed public/private answers fail closed.
-func (p *DestinationPolicy) selectAddress(host string, port uint16, exact bool, ips []netip.Addr) (string, error) {
-	internal := p.internalAllowed(host, port, exact)
+func (p *DestinationPolicy) selectAddress(host string, port uint16, exact bool, ips []netip.Addr, twsWildcard ...bool) (string, error) {
+	internal := p.internalAllowed(host, port, exact, twsWildcard...)
+	pinned := p.twsAddress(host, port, exact, twsWildcard...)
 	if port == 0 || len(ips) == 0 || metadataHost(host) || (host != "" && internalHost(host) && !internal) {
 		return "", fmt.Errorf("destination denied")
 	}
 	for _, ip := range ips {
-		if permanentlyDenied(ip) || (!internal && !p.public(ip)) {
+		if permanentlyDenied(ip) || (pinned.IsValid() && ip.Unmap() != pinned) || (!internal && !p.public(ip)) {
 			return "", fmt.Errorf("destination address denied")
 		}
 	}
 	return net.JoinHostPort(ips[0].Unmap().String(), strconv.Itoa(int(port))), nil
 }
-func (p *DestinationPolicy) resolve(ctx context.Context, dest egresspolicy.Destination, exact bool) (string, error) {
-	internal := p.internalAllowed(dest.Hostname, dest.Port, exact)
+func (p *DestinationPolicy) resolve(ctx context.Context, dest egresspolicy.Destination, exact bool, twsWildcard ...bool) (string, error) {
+	internal := p.internalAllowed(dest.Hostname, dest.Port, exact, twsWildcard...)
 	if dest.Hostname != "" && internalHost(dest.Hostname) && !internal {
 		return "", fmt.Errorf("internal host denied")
 	}
@@ -165,7 +204,7 @@ func (p *DestinationPolicy) resolve(ctx context.Context, dest egresspolicy.Desti
 			return "", err
 		}
 	}
-	return p.selectAddress(dest.Hostname, dest.Port, exact, ips)
+	return p.selectAddress(dest.Hostname, dest.Port, exact, ips, twsWildcard...)
 }
 
 // Check is Envoy's network ext_authz call on the already policy-authorized

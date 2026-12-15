@@ -500,3 +500,21 @@ func (p *Policy) ExactRequestRule(index int, host string) bool {
 	}
 	return false
 }
+
+// HTTPSWildcardRequestRule reports whether the selected rule explicitly names
+// this one-label wildcard and only port 443, not merely a wider matching rule.
+func (p *Policy) HTTPSWildcardRequestRule(index int, wildcard string, dest Destination) bool {
+	if index < 0 || index >= len(p.rules) || dest.Port != 443 {
+		return false
+	}
+	rule := p.rules[index]
+	if rule.protocol != protocolHTTPS || rule.anyPort || len(rule.ports) != 1 || rule.ports[0] != 443 {
+		return false
+	}
+	for _, pattern := range rule.patterns {
+		if pattern.wildcard && pattern.String() == wildcard && pattern.Matches(dest.Hostname) {
+			return true
+		}
+	}
+	return false
+}
