@@ -263,6 +263,25 @@ const actorConnectCircuitBreakerLimit = 1048576
 // tunnelIdleTimeout closes unused tunnels, which hold actor connections.
 const tunnelIdleTimeout = 60 * time.Second
 
+// tunnelHTTP1IdleTimeout closes an idle HTTP/1.1 tunnel before the actor's
+// own keep-alive can. Each HTTP/1.1 tunnel is one keep-alive connection to the
+// actor's server, and the server closes it after its idle timeout: Node.js
+// (every Next.js app) after 5s, uvicorn and Apache after 5s too. If the router
+// still holds the connection, it sends the next request into the close and
+// the caller gets a 503 UC (connection termination before headers) that never
+// reached the app. Closing first, with a second of margin, removes that race
+// for every server whose keep-alive is at least 5s. HTTP/2 tunnels keep
+// tunnelIdleTimeout: a server ends those with GOAWAY, which Envoy handles.
+const tunnelHTTP1IdleTimeout = 4 * time.Second
+
+// tunnelHTTP1RetryMethods may retry once when the HTTP/1.1 tunnel resets
+// before response headers: the keep-alive race above against a server whose
+// keep-alive is shorter than tunnelHTTP1IdleTimeout. Only safe methods. A
+// POST may already have reached the app, and Envoy's reset-before-request does
+// not cover the race (it marks the request started once its headers are
+// encoded on the pooled connection), so nothing else retries.
+var tunnelHTTP1RetryMethods = []string{"GET", "HEAD"}
+
 // XdsServer implements an aggregated discovery service server for dynamic Envoy router nodes.
 type XdsServer struct {
 	xdsPort      int
@@ -1017,10 +1036,12 @@ func buildActorTunnelCluster(name string, http2 bool) *clusterv3.Cluster {
 			HttpProtocolOptions: &corev3.Http1ProtocolOptions{},
 		},
 	}
+	idleTimeout := tunnelHTTP1IdleTimeout
 	if http2 {
 		explicit.ProtocolConfig = &httpv3.HttpProtocolOptions_ExplicitHttpConfig_Http2ProtocolOptions{
 			Http2ProtocolOptions: &corev3.Http2ProtocolOptions{},
 		}
+		idleTimeout = tunnelIdleTimeout
 	}
 	return &clusterv3.Cluster{
 		Name: name,
@@ -1047,7 +1068,7 @@ func buildActorTunnelCluster(name string, http2 bool) *clusterv3.Cluster {
 		TypedExtensionProtocolOptions: map[string]*anypb.Any{
 			httpProtocolOptionsName: newAny(&httpv3.HttpProtocolOptions{
 				CommonHttpProtocolOptions: &corev3.HttpProtocolOptions{
-					IdleTimeout: durationpb.New(tunnelIdleTimeout),
+					IdleTimeout: durationpb.New(idleTimeout),
 				},
 				UpstreamProtocolOptions: &httpv3.HttpProtocolOptions_ExplicitHttpConfig_{
 					ExplicitHttpConfig: explicit,
@@ -1226,8 +1247,35 @@ func (x *XdsServer) buildActorTunnelRoutes() []*routev3.Route {
 			},
 		},
 	}
+	http1 := route(ActorTunnelHTTP1ClusterName)
+	http1.GetRoute().RetryPolicy = tunnelHTTP1RetryPolicy()
 	routes := x.withCachedRoute(route(ActorTunnelHTTP2ClusterName, grpcHeaders...))
-	return append(routes, x.withCachedRoute(route(ActorTunnelHTTP1ClusterName))...)
+	return append(routes, x.withCachedRoute(http1)...)
+}
+
+// tunnelHTTP1RetryPolicy retries a safe request once when its HTTP/1.1 tunnel
+// resets before any response headers (see tunnelHTTP1RetryMethods). The retry
+// stays inside Envoy's router filter: ext_proc, and so the actor's resume, run
+// once per request, and the same tunnel key picks the same actor. Retries also
+// count against the cluster's default max_retries circuit breaker, so a burst
+// of resets cannot multiply load.
+func tunnelHTTP1RetryPolicy() *routev3.RetryPolicy {
+	methods := make([]*routev3.HeaderMatcher, 0, len(tunnelHTTP1RetryMethods))
+	for _, m := range tunnelHTTP1RetryMethods {
+		methods = append(methods, &routev3.HeaderMatcher{
+			Name: ":method",
+			HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{
+				StringMatch: &matcherv3.StringMatcher{
+					MatchPattern: &matcherv3.StringMatcher_Exact{Exact: m},
+				},
+			},
+		})
+	}
+	return &routev3.RetryPolicy{
+		RetryOn:                 "reset",
+		NumRetries:              wrapperspb.UInt32(1),
+		RetriableRequestHeaders: methods,
+	}
 }
 
 func (x *XdsServer) buildMainInternalListener() *listenerv3.Listener {

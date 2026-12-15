@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
@@ -34,6 +35,7 @@ import (
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"github.com/spf13/pflag"
+	"google.golang.org/protobuf/proto"
 
 	"go.ate.dev/substrate/cmd/atenet/internal/router/extproc"
 	"go.ate.dev/substrate/internal/atenet"
@@ -325,6 +327,36 @@ func TestXdsServer_ActorTunnelRoutes(t *testing.T) {
 		}
 	}
 
+	// gRPC (HTTP/2, POST) never retries; HTTP/1.1 retries GET and HEAD once on a reset.
+	if p := grpc.GetRoute().GetRetryPolicy(); p != nil {
+		t.Errorf("gRPC route retry policy = %v, want none: a POST may have reached the app", p)
+	}
+	p := rest.GetRoute().GetRetryPolicy()
+	if p.GetRetryOn() != "reset" || p.GetNumRetries().GetValue() != 1 {
+		t.Errorf("fallback route retry_on %q num_retries %d, want reset and 1", p.GetRetryOn(), p.GetNumRetries().GetValue())
+	}
+	var methods []string
+	for _, h := range p.GetRetriableRequestHeaders() {
+		if h.GetName() != ":method" || h.GetInvertMatch() {
+			t.Errorf("fallback route retries on header matcher %v, want :method only", h)
+		}
+		methods = append(methods, h.GetStringMatch().GetExact())
+	}
+	if !slices.Equal(methods, []string{"GET", "HEAD"}) {
+		t.Errorf("fallback route retries methods %v, want [GET HEAD]", methods)
+	}
+
+	if !proto.Equal(grpcCached.GetRoute().GetRetryPolicy(), grpc.GetRoute().GetRetryPolicy()) ||
+		!proto.Equal(restCached.GetRoute().GetRetryPolicy(), rest.GetRoute().GetRetryPolicy()) {
+		t.Fatal("cache-hit routes changed retry policy")
+	}
+	uncached := NewXdsServer(0)
+	plain := uncached.buildActorTunnelRoutes()
+	if len(plain) != 2 || plain[0].GetRoute().GetRetryPolicy() != nil ||
+		!proto.Equal(plain[1].GetRoute().GetRetryPolicy(), p) {
+		t.Fatal("cache-disabled routes changed retry policy")
+	}
+
 	for _, r := range routes {
 		if got := r.GetRequestHeadersToRemove(); len(got) != 1 || got[0] != atenet.TargetActorHeader {
 			t.Errorf("route to %s removes %v, want [%s]: nothing else strips it before the actor", r.GetRoute().GetCluster(), got, atenet.TargetActorHeader)
@@ -436,6 +468,11 @@ func TestXdsServer_ActorTunnelClusters(t *testing.T) {
 		}
 	}
 
+	// Node.js closes an idle keep-alive connection after 5s by default: the
+	// router must close an idle HTTP/1.1 tunnel first, with margin.
+	if nodeKeepAlive := 5 * time.Second; tunnelHTTP1IdleTimeout > nodeKeepAlive-time.Second {
+		t.Errorf("HTTP/1.1 tunnel idle timeout %v does not close before a %v server keep-alive", tunnelHTTP1IdleTimeout, nodeKeepAlive)
+	}
 	for _, http2 := range []bool{false, true} {
 		c := buildActorTunnelCluster("tunnel", http2)
 		target := c.GetLoadAssignment().GetEndpoints()[0].GetLbEndpoints()[0].GetEndpoint().GetAddress().GetEnvoyInternalAddress()
@@ -447,8 +484,12 @@ func TestXdsServer_ActorTunnelClusters(t *testing.T) {
 		if http2 && explicit.GetHttp2ProtocolOptions() == nil || !http2 && explicit.GetHttpProtocolOptions() == nil {
 			t.Errorf("http2=%v: tunnel cluster protocol = %v", http2, explicit)
 		}
-		if got := opts.GetCommonHttpProtocolOptions().GetIdleTimeout().AsDuration(); got != tunnelIdleTimeout {
-			t.Errorf("http2=%v: tunnel idle timeout = %v, want %v", http2, got, tunnelIdleTimeout)
+		want := tunnelHTTP1IdleTimeout
+		if http2 {
+			want = tunnelIdleTimeout
+		}
+		if got := opts.GetCommonHttpProtocolOptions().GetIdleTimeout().AsDuration(); got != want {
+			t.Errorf("http2=%v: tunnel idle timeout = %v, want %v", http2, got, want)
 		}
 		checkCircuitBreakers(t, c, tunnelCircuitBreakerLimit)
 	}
