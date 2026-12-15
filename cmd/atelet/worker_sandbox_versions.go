@@ -511,6 +511,10 @@ func runRunscCPUFeatures(ctx context.Context, runscPath string) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("%w: %s cpu-features --bitmask: %w", errPermanent, runscPath, err)
 	}
+	mask, err = hardware.PortableCPUFeatureMask(runtime.GOARCH, mask)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s cpu-features --bitmask: %w", errPermanent, runscPath, err)
+	}
 	if mask == "0" {
 		return "", fmt.Errorf("%w: %s cpu-features --bitmask reported no features", errPermanent, runscPath)
 	}

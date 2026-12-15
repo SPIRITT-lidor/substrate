@@ -1085,6 +1085,21 @@ func TestRunRunscCPUFeatures(t *testing.T) {
 		t.Errorf("runRunscCPUFeatures() = (%q, %v), want (%q, nil)", got, err, testCPUFeaturesMask)
 	}
 
+	// SPIRITT: bit 24 is tsc_deadline_timer; bit 300 is outside the
+	// original portable list. Neither may be stamped onto a snapshot.
+	portableBlocks := "0x01000001,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00000000,0x00001000"
+	got, err = runRunscCPUFeatures(ctx, script("portable", "echo "+portableBlocks+"\n"))
+	wantPortable := "1"
+	if runtime.GOARCH != "amd64" {
+		wantPortable, err = hardware.EncodeCPUFeatureMask(portableBlocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err != nil || got != wantPortable {
+		t.Errorf("portable runRunscCPUFeatures() = (%q, %v), want (%q, nil)", got, err, wantPortable)
+	}
+
 	// A binary that runs and fails, prints nothing, reports no features, or
 	// prints what does not encode will do so again: permanent, with its stderr
 	// in the error. A runsc from before --bitmask is the first kind.
