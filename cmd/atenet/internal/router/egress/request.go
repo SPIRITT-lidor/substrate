@@ -111,6 +111,19 @@ func (h *Handler) handleRequest(ctx context.Context, md *extproc.RequestMetadata
 		slog.WarnContext(ctx, "egress denied: no rule allows the destination", attrs(decision)...)
 		return extproc.Result{}, extproc.NewReqError(envoy_type.StatusCode_Forbidden, deniedBody)
 	}
+	// Path-scoped credentials require TLS, not merely a request to port 443.
+	if !decrypted && h.destinations != nil {
+		for _, scope := range h.destinations.CredentialPaths {
+			if scope.Host != dest.Hostname {
+				continue
+			}
+			for _, inj := range decision.Effects.GetReplaceHeaders() {
+				if value, ok := md.Headers[strings.ToLower(inj.GetHeader())]; ok && h.destinations.injectsInto(ref, dest, inj, value) {
+					return extproc.Result{}, extproc.NewReqError(envoy_type.StatusCode_Forbidden, deniedBody)
+				}
+			}
+		}
+	}
 	address := ""
 	if h.destinations != nil {
 		address, err = h.destinations.resolve(ctx, dest, policy.ExactRequestRule(decision.RuleIndex, dest.Hostname))
@@ -122,6 +135,9 @@ func (h *Handler) handleRequest(ctx context.Context, md *extproc.RequestMetadata
 	effectsCtx, cancel := context.WithTimeout(ctx, injectionTimeout)
 	defer cancel()
 	actorUID := md.Attribute(extproc.ActorUIDFilterStateAttribute)
+	if decision.TLSEffects.GetClientCertificate() != nil && !h.destinations.allowsCredentialPath(dest, md.Method, md.Headers[":path"]) {
+		return extproc.Result{}, extproc.NewReqError(envoy_type.StatusCode_Forbidden, deniedBody)
+	}
 	clientCert, err := h.clientCertificate(effectsCtx, ref, actorUID, dest, decision.TLSEffects.GetClientCertificate())
 	if err != nil {
 		return extproc.Result{}, err

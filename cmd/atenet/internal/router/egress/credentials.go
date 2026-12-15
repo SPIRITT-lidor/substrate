@@ -115,6 +115,10 @@ func (h *Handler) applyEffects(ctx context.Context, ref resources.ActorRef, dest
 		return nil, nil
 	}
 
+	// Apply operator limits before resolving any credential source.
+	if !h.destinations.allowsCredentialPath(dest, headers[":method"], headers[":path"]) {
+		return nil, extproc.NewReqError(envoy_type.StatusCode_Forbidden, deniedBody)
+	}
 	setHeaders := make([]*corev3.HeaderValueOption, 0, len(injections))
 	for _, inj := range injections {
 		if err := validateInjectHeader(inj.GetHeader()); err != nil {

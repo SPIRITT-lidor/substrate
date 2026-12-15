@@ -35,9 +35,10 @@ import (
 // An internal exception needs both an exact actor rule and this exact host/port.
 // TLS passthrough has no internal exceptions.
 type DestinationPolicy struct {
-	Internal    []InternalDestination `json:"internal"`
-	DeniedCIDRs []string              `json:"denied_cidrs"`
-	denied      []netip.Prefix
+	Internal        []InternalDestination  `json:"internal"`
+	DeniedCIDRs     []string               `json:"denied_cidrs"`
+	CredentialPaths []CredentialPathPolicy `json:"credential_paths"`
+	denied          []netip.Prefix
 }
 type InternalDestination struct {
 	Host string `json:"host"`
@@ -67,6 +68,9 @@ func (h *Handler) ConfigureDestinations(path string) error {
 		if err != nil || host.Hostname != d.Host || host.Port != 0 || d.Port == 0 || strings.Contains(d.Host, "*") || metadataHost(d.Host) {
 			return fmt.Errorf("invalid internal destination %q:%d", d.Host, d.Port)
 		}
+	}
+	if err := validateCredentialPaths(p.CredentialPaths); err != nil {
+		return err
 	}
 	h.destinations = p
 	return nil
