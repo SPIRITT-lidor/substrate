@@ -38,7 +38,9 @@ type DestinationPolicy struct {
 	Internal        []InternalDestination  `json:"internal"`
 	DeniedCIDRs     []string               `json:"denied_cidrs"`
 	CredentialPaths []CredentialPathPolicy `json:"credential_paths"`
-	denied          []netip.Prefix
+	// Injection into a listed host's header only replaces a listed placeholder.
+	CredentialPlaceholders []CredentialPlaceholderPolicy `json:"credential_placeholders"`
+	denied                 []netip.Prefix
 }
 type InternalDestination struct {
 	Host string `json:"host"`
@@ -70,6 +72,9 @@ func (h *Handler) ConfigureDestinations(path string) error {
 		}
 	}
 	if err := validateCredentialPaths(p.CredentialPaths); err != nil {
+		return err
+	}
+	if err := validateCredentialPlaceholders(p.CredentialPlaceholders); err != nil {
 		return err
 	}
 	h.destinations = p

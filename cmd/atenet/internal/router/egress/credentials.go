@@ -107,7 +107,7 @@ func mapTokenExchangeError(err error) error {
 func (h *Handler) applyEffects(ctx context.Context, ref resources.ActorRef, dest egresspolicy.Destination, headers map[string]string, effects *ateapi.HttpRuleEffects, clientCert *clientCert) ([]*corev3.HeaderValueOption, error) {
 	var injections []*ateapi.CredentialHeader
 	for _, inj := range effects.GetReplaceHeaders() {
-		if _, ok := headers[strings.ToLower(inj.GetHeader())]; ok {
+		if value, ok := headers[strings.ToLower(inj.GetHeader())]; ok && h.destinations.injectsInto(ref, dest, inj, value) {
 			injections = append(injections, inj)
 		}
 	}
