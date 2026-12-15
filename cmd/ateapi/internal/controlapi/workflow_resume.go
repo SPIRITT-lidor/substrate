@@ -474,6 +474,12 @@ func (w *ActorWorkflow) assignWorkerAttempt(ctx context.Context, actorRef resour
 		}
 		if errors.Is(err, scheduling.ErrNoCapacity) {
 			outcome = ateattr.SchedulerOutcomeNoCapacity
+			if class == "" {
+				// A cold boot has no snapshot to name its class. Name the
+				// class of the pools it asked for, so capacity that scales
+				// by class can wake from zero.
+				class = w.selectedPoolClass(constraints)
+			}
 			return nil, nil, apierror.ResourceExhausted("%w", errNoWorkerRoom).WithCause(err)
 		}
 		return nil, nil, err

@@ -49,6 +49,7 @@ import (
 	"go.ate.dev/substrate/internal/serverboot"
 	"go.ate.dev/substrate/internal/serverboot/pprofserver"
 	"go.ate.dev/substrate/internal/version"
+	"go.ate.dev/substrate/pkg/client/clientset/versioned"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -277,6 +278,10 @@ func main() {
 	if err != nil {
 		serverboot.Fatal(ctx, "Failed to create Kubernetes client", err)
 	}
+	ateClient, err := newAteClient()
+	if err != nil {
+		serverboot.Fatal(ctx, "Failed to create ate client", err)
+	}
 
 	serverCreds, err := buildServerCreds(ctx)
 	if err != nil {
@@ -316,6 +321,7 @@ func main() {
 	srv, err := server.New(cacheCtx, shutdownCtx, server.Config{
 		Store:                       persistence,
 		KubeClient:                  clientset,
+		AteClient:                   ateClient,
 		AteletNamespace:             ateletNamespace,
 		AteletSPIFFEID:              ateletSPIFFEID,
 		AteletClientCredBundle:      *ateletClientCredBundle,
@@ -535,6 +541,15 @@ func connectPostgresWithRetries(ctx context.Context) (*atepg.Persistence, error)
 		}
 	}
 	return nil, fmt.Errorf("connect to PostgreSQL after %d attempts: %w", postgresConnectTries, connectErr)
+}
+
+// newAteClient builds the ate clientset from in-cluster config.
+func newAteClient() (versioned.Interface, error) {
+	config, err := rest.InClusterConfig()
+	if err != nil {
+		return nil, fmt.Errorf("get cluster config: %w", err)
+	}
+	return versioned.NewForConfig(config)
 }
 
 // newKubeClient builds the standard Kubernetes clientset from in-cluster config.

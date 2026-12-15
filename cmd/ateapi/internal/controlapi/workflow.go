@@ -115,7 +115,10 @@ type ActorWorkflow struct {
 	pluginRegistry          VolumePluginRegistry
 	objectStorePlugin       objectstore.ControlProviderClient
 	clusterSnapshotLocation string
-	gates                   *preview.Gates
+	// listWorkerPools lists the WorkerPools a no_capacity miss may name; nil
+	// leaves a cold boot's miss without a class.
+	listWorkerPools workerPoolLister
+	gates           *preview.Gates
 }
 
 // NewActorWorkflow creates a new ActorWorkflow. instruments may be nil.
