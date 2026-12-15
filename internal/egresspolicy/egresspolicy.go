@@ -486,3 +486,17 @@ func ValidateDNSEgressPolicy(mode string) error {
 		return fmt.Errorf("unsupported --dns-egress-policy %q (must be %q)", mode, DNSEgressPolicyEnforceInAtunnel)
 	}
 }
+
+// ExactRequestRule reports whether the selected rule names this host literally.
+// Wildcards cannot opt an actor into a platform-owned internal exception.
+func (p *Policy) ExactRequestRule(index int, host string) bool {
+	if index < 0 || index >= len(p.rules) || host == "" {
+		return false
+	}
+	for _, pattern := range p.rules[index].patterns {
+		if pattern.rank() == rankExact && pattern.String() == host {
+			return true
+		}
+	}
+	return false
+}

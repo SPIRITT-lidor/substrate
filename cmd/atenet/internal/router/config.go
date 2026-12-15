@@ -179,7 +179,8 @@ type routerConfig struct {
 	// EgressPolicyCacheTTL is how long the egress handler reuses a fetched
 	// EgressPolicy, and so how long a policy change takes to bite. 0 disables
 	// the cache.
-	EgressPolicyCacheTTL time.Duration
+	EgressPolicyCacheTTL        time.Duration
+	EgressDestinationPolicyFile string
 	// ClientCertSDSPath is the unix socket the egress gateway serves upstream
 	// client certificates on, for its Envoy's on-demand SDS. Empty turns
 	// client certificates off: every request whose rule selects one is denied.

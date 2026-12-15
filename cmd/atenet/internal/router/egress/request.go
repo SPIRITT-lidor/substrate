@@ -111,6 +111,14 @@ func (h *Handler) handleRequest(ctx context.Context, md *extproc.RequestMetadata
 		slog.WarnContext(ctx, "egress denied: no rule allows the destination", attrs(decision)...)
 		return extproc.Result{}, extproc.NewReqError(envoy_type.StatusCode_Forbidden, deniedBody)
 	}
+	address := ""
+	if h.destinations != nil {
+		address, err = h.destinations.resolve(ctx, dest, policy.ExactRequestRule(decision.RuleIndex, dest.Hostname))
+		if err != nil {
+			slog.WarnContext(ctx, "egress denied: destination is not public or explicitly permitted", attrs(decision)...)
+			return extproc.Result{}, extproc.WrapReqError(envoy_type.StatusCode_Forbidden, err, deniedBody)
+		}
+	}
 	effectsCtx, cancel := context.WithTimeout(ctx, injectionTimeout)
 	defer cancel()
 	actorUID := md.Attribute(extproc.ActorUIDFilterStateAttribute)
@@ -125,6 +133,10 @@ func (h *Handler) handleRequest(ctx context.Context, md *extproc.RequestMetadata
 	answer := map[string]string{
 		extproc.EgressDialKey:     extproc.EgressDialName,
 		extproc.EgressDialHostKey: dialHost(dest),
+	}
+	if address != "" {
+		// ORIGINAL_DST dials this checked answer without another DNS lookup.
+		answer["address"] = address
 	}
 	if clientCert != nil {
 		answer[extproc.EgressClientCertKey] = string(clientCert.name)

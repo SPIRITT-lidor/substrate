@@ -166,6 +166,7 @@ func TestActorClientCertificate(t *testing.T) {
 	client := newCertMockClient(t, clientCertPolicy(actorCertSource(), actorJWTHeader("authorization")))
 	certs := NewClientCertificates(client)
 	h := New(client, nil, 0, nil, actorjwt.New(client), nil, certs)
+	h.destinations = nil // This fixture isolates certificate effects from DNS.
 
 	res, err := h.HandleRequestHeaders(context.Background(),
 		withAuthorization(innerMetadata(extproc.EgressTLSMITMFilterChainName, "GET", "api.example.com", nil)))
@@ -212,6 +213,7 @@ const recreatedUID = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 func TestActorClientCertificatePerActorUID(t *testing.T) {
 	client := newCertMockClient(t, clientCertPolicy(actorCertSource()))
 	h := New(client, nil, 0, nil, actorjwt.New(client), nil, NewClientCertificates(client))
+	h.destinations = nil // This fixture isolates certificate effects from DNS.
 	request := func(uid string) string {
 		t.Helper()
 		res, err := h.HandleRequestHeaders(context.Background(),
@@ -245,6 +247,7 @@ func TestActorClientCertificateMintsPerActorUID(t *testing.T) {
 		client := newCertMockClient(t, clientCertPolicy(actorCertSource()))
 		client.gate = make(chan struct{})
 		h := New(client, nil, 0, nil, actorjwt.New(client), nil, NewClientCertificates(client))
+		h.destinations = nil // This fixture isolates certificate effects from DNS.
 		uids := []string{testEgressActorUID, recreatedUID}
 		names := make([]string, len(uids))
 		var wg sync.WaitGroup
@@ -279,6 +282,7 @@ func TestActorClientCertificateRenewsUnderANewName(t *testing.T) {
 		client := newCertMockClient(t, clientCertPolicy(actorCertSource()))
 		certs := NewClientCertificates(client)
 		h := New(client, nil, 0, nil, actorjwt.New(client), nil, certs)
+		h.destinations = nil // This fixture isolates certificate effects from DNS.
 		request := func() string {
 			t.Helper()
 			res, err := h.HandleRequestHeaders(context.Background(),
@@ -349,6 +353,7 @@ func TestCredentialClientCertificate(t *testing.T) {
 	client := newCertMockClient(t, clientCertPolicy(credentialCertSource(uri)))
 	certs := NewClientCertificates(client)
 	h := New(client, nil, 0, map[string]credprovider.CredentialProviderClient{injectionProviderName: provider}, actorjwt.New(client), nil, certs)
+	h.destinations = nil // This fixture isolates certificate effects from DNS.
 
 	var names []string
 	for range 2 {
@@ -417,6 +422,7 @@ func TestClientCertificateDenials(t *testing.T) {
 			}
 			provider := &fakeProvider{resp: &credprovider.FetchSecretResponse{OpaqueBytes: tc.bundle}}
 			h := New(client, nil, 0, map[string]credprovider.CredentialProviderClient{injectionProviderName: provider}, actorjwt.New(client), nil, certs)
+			h.destinations = nil // This fixture isolates certificate effects from DNS.
 			var attrs map[string]string
 			if tc.noUID {
 				attrs = map[string]string{extproc.ActorUIDFilterStateAttribute: ""}
@@ -438,6 +444,7 @@ func TestActorClientCertificateMintOutlastsTheRequest(t *testing.T) {
 		client := newCertMockClient(t, clientCertPolicy(actorCertSource()))
 		client.block = true
 		h := New(client, nil, 0, nil, actorjwt.New(client), nil, NewClientCertificates(client))
+		h.destinations = nil // This fixture isolates certificate effects from DNS.
 		_, err := h.HandleRequestHeaders(context.Background(),
 			innerMetadata(extproc.EgressTLSMITMFilterChainName, "GET", "api.example.com", nil))
 		wantStatus(t, err, envoy_type.StatusCode_ServiceUnavailable)

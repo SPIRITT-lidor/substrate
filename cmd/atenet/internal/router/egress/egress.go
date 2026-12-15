@@ -79,7 +79,8 @@ const deniedBody = "egress denied"
 // Handler authenticates the actor behind each egress CONNECT and authorizes
 // the traffic inside the tunnel against the actor's EgressPolicy.
 type Handler struct {
-	apiClient ateapi.ControlClient
+	destinations *DestinationPolicy
+	apiClient    ateapi.ControlClient
 	// loadActorIdentityRoots yields the actor-identity CA bundle every actor
 	// certificate must chain to. An error fails the CONNECT closed.
 	loadActorIdentityRoots func() (*x509.CertPool, error)
@@ -131,6 +132,7 @@ func New(
 	}
 	return &Handler{
 		apiClient:              apiClient,
+		destinations:           &DestinationPolicy{},
 		loadActorIdentityRoots: loadActorIdentityRoots,
 		policies:               newPolicyCache(apiClient, policyCacheTTL),
 		actorJWTs:              actorJWTs,

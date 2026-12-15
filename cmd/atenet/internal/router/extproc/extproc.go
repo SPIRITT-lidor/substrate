@@ -31,6 +31,7 @@ import (
 	"log/slog"
 	"time"
 
+	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoy_type "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -82,6 +83,9 @@ func (s *Server) NewGRPCServer() *grpc.Server {
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 	)
 	extprocv3.RegisterExternalProcessorServer(grpcServer, s)
+	if h, ok := s.handlers[DirectionEgress].(authv3.AuthorizationServer); ok {
+		authv3.RegisterAuthorizationServer(grpcServer, h)
+	}
 	return grpcServer
 }
 

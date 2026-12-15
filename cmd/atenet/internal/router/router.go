@@ -276,6 +276,9 @@ func (s *RouterServer) Run(ctx context.Context) error {
 			clientCerts = egress.NewClientCertificates(s.apiClient)
 		}
 		egressHandler := egress.New(s.apiClient, loadActorIdentityRoots, s.cfg.EgressPolicyCacheTTL, providers, actorJWTs, tokenBroker, clientCerts)
+		if err := egressHandler.ConfigureDestinations(s.cfg.EgressDestinationPolicyFile); err != nil {
+			return fmt.Errorf("egress destination policy: %w", err)
+		}
 		handlers[egressHandler.Direction()] = egressHandler
 	}
 
