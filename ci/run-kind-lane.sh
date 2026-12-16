@@ -91,8 +91,15 @@ if [[ "$lane" == platform || "$lane" == platform-forward ]]; then
       # by the drain within its first second (pipeline 3206051019). Probe a settled pool.
       phase settle-counter-pool settle_counter_pool || upgrade_rc=$?
       phase carry-seed platform_accept carry carry || accept_rc=$?
-      phase accept-branch platform_accept fresh branch || accept_rc=$?
-      platform_diagnostics branch
+      # Two images on the upgraded cluster: the rc.1-built counter (still in the
+      # demo template) and the branch-built one, to separate image from cluster state.
+      phase accept-upgraded-rc1-image platform_accept fresh upgraded-rc1img || accept_rc=$?
+      platform_diagnostics upgraded-rc1img
+      curl -fsS http://localhost:5001/v2/counter/tags/list || true
+      branch_image=$(branch_counter_image) && echo "branch counter image $branch_image"
+      phase accept-upgraded-branch-image env PLATFORM_ACCEPT_IMAGE="$branch_image" \
+        bash -c 'source ci/platform-slice.sh; platform_accept fresh upgraded-branchimg' || accept_rc=$?
+      platform_diagnostics upgraded-branchimg
     fi
     ((upgrade_rc == 0)) || accept_rc=$upgrade_rc
   fi

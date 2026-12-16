@@ -129,7 +129,8 @@ async def run(mode: str, label: str) -> None:
         await check("carry_delete", client.delete_actor(ATESPACE, name))
         del before
         return
-    image = await check("counter_image", counter_image(client))
+    image = os.environ.get("PLATFORM_ACCEPT_IMAGE") or await check("counter_image", counter_image(client))
+    print(f"PLATFORM_IMAGE {image}", flush=True)
     body = await check("compose_template", compose_template(client, image))
     template_name = body["metadata"]["name"]
     await check("template_with_volume_class", client.create_actor_template(body))

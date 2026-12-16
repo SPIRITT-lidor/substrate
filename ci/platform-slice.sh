@@ -97,3 +97,12 @@ settle_counter_pool() {
   echo "counter pool still has terminating pods" >&2
   return 1
 }
+
+branch_counter_image() {
+  # ko pushed this checkout's counter as :latest during "deploy demo counter".
+  local digest
+  digest=$(curl -fsS -o /dev/null -D - \
+    -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+    http://localhost:5001/v2/counter/manifests/latest | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')
+  [[ $digest == sha256:* ]] && echo "localhost:5001/counter@$digest"
+}
