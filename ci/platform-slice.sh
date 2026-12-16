@@ -83,3 +83,17 @@ clear_node_image_cache() {
     docker exec "$node" sh -c 'for d in /var/lib/ate/image-cache*; do [ -d "$d" ] && find "$d" -mindepth 1 -delete; done; ls -la /var/lib/ate' || true
   done
 }
+
+settle_counter_pool() {
+  local k=(kubectl --context kind-kind -n ate-demo-counter)
+  "${k[@]}" rollout status deployment/counter --timeout=10m
+  for _ in $(seq 1 60); do
+    if [[ -z $("${k[@]}" get pods -o jsonpath='{range .items[?(@.metadata.deletionTimestamp)]}{.metadata.name}{"\n"}{end}') ]]; then
+      "${k[@]}" get pods -o wide
+      return 0
+    fi
+    sleep 5
+  done
+  echo "counter pool still has terminating pods" >&2
+  return 1
+}

@@ -87,6 +87,9 @@ if [[ "$lane" == platform || "$lane" == platform-forward ]]; then
     if ((upgrade_rc == 0)); then
       phase upgrade-csi-nfs go run ./cmd/ate-setup --kind setup csi nfs || upgrade_rc=$?
       phase upgrade-demo-counter go run ./cmd/ate-setup --kind deploy demo counter || upgrade_rc=$?
+      # The new demo rolls the counter pool; an actor placed mid-roll is checkpointed
+      # by the drain within its first second (pipeline 3206051019). Probe a settled pool.
+      phase settle-counter-pool settle_counter_pool || upgrade_rc=$?
       phase carry-seed platform_accept carry carry || accept_rc=$?
       phase accept-branch platform_accept fresh branch || accept_rc=$?
       platform_diagnostics branch
