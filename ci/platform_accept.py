@@ -39,7 +39,7 @@ from spiritt_platform.substrate.vendor import ateapi_v1_pb2 as pb
 
 ARTIFACTS = Path(os.environ.get("ARTIFACTS", "_artifacts"))
 ATESPACE = "platform-accept"
-SEED_FILE = ARTIFACTS / "platform-accept-seed.json"
+SEED_FILE = ARTIFACTS / "platform-seed-actor.json"
 RESULTS: list[dict] = []
 
 
