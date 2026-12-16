@@ -13,6 +13,7 @@ platform-kind-forward:
   extends: .kind-e2e
   rules:
     - if: '$CI_COMMIT_BRANCH == "5572-platform-kind"'
+    - if: '$CI_COMMIT_BRANCH == "4967-kind-isolate"'
     - if: '$CI_PIPELINE_SOURCE == "pipeline" && $PLATFORM_FORWARD == "true"'
   timeout: 60m
   variables:

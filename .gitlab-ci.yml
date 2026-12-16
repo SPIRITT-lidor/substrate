@@ -5,6 +5,7 @@ workflow:
     - if: '$CI_COMMIT_BRANCH == "5572-kind-e2e-ci" && ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api")'
     # Platform slice lane (#5572): this branch, and multi-project triggers from spiritt-platform.
     - if: '$CI_COMMIT_BRANCH == "5572-platform-kind" && $CI_PIPELINE_SOURCE =~ /^(push|web|api)$/'
+    - if: '$CI_COMMIT_BRANCH == "4967-kind-isolate" && $CI_PIPELINE_SOURCE == "push"'
     - if: '$CI_PIPELINE_SOURCE == "pipeline"'
 
 include:

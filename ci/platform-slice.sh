@@ -71,6 +71,13 @@ platform_diagnostics() {
       --ignore-errors --previous >"$out/$app.previous.log" 2>&1 || true
   done
   timeout 20 "${k[@]}" get workers.ate.dev,workerpools.ate.dev -A -o wide >"$out/workers.txt" 2>&1 || true
+  if [[ $1 == upgraded-* ]]; then
+    local pod
+    for pod in $("${k[@]}" -n ate-demo-counter get pods -o name); do
+      timeout 20 "${k[@]}" -n ate-demo-counter logs "$pod" --all-containers --prefix --timestamps --tail=300 \
+        >"$out/worker-${pod#pod/}.log" 2>&1 || true
+    done
+  fi
   for node in $(docker ps --filter label=io.x-k8s.kind.cluster=kind --format '{{.Names}}'); do
     docker exec "$node" sh -c 'ls -la /var/lib/ate /var/lib/ate/image-cache* 2>&1; cat /var/lib/ate/image-cache*/layout* 2>&1' \
       >"$out/node-$node-ate.txt" 2>&1 || true
