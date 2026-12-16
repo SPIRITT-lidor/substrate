@@ -75,6 +75,8 @@ if [[ "$lane" == platform || "$lane" == platform-forward ]]; then
     # shellcheck disable=SC2016
     phase install-old bash -euc 'new=$PWD; cd /tmp/substrate-old; "$new/.github/scripts/upgrade-e2e/install-old.sh" gvisor'
     phase csi-nfs-old bash -euc 'cd /tmp/substrate-old; go run ./cmd/ate-setup --kind setup csi nfs'
+    # rc.1 names Kubernetes StorageClasses; its kind NFS class is csi-nfs-sc.
+    export PLATFORM_ACCEPT_STORAGE_CLASS=csi-nfs-sc
     phase accept-rc1 platform_accept fresh rc1 || accept_rc=$?
     phase seed-rc1 platform_accept seed seed || accept_rc=$?
     platform_diagnostics rc1
