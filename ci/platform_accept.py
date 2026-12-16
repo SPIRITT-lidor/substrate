@@ -116,7 +116,7 @@ async def run(mode: str, label: str) -> None:
     client = ac.AteClient(settings)
     caps = await check("capability_probe", client.server_capabilities(refresh=True))
     if caps.external_volume_classes:
-        client = ac.AteClient(settings, volume_classes=await class_source(client, "csi-nfs"))
+        client = ac.AteClient(settings, volume_classes=await check("volume_class_source", class_source(client, "csi-nfs")))
     await check("atespace", client.ensure_atespace(ATESPACE))
     if mode == "carry":
         seed = json.loads(SEED_FILE.read_text())
@@ -211,7 +211,8 @@ def main() -> int:
     rc = 0
     try:
         asyncio.run(run(mode, label))
-    except Exception:  # noqa: BLE001 - already recorded as a failed check
+    except Exception:  # noqa: BLE001 - recorded as a failed check
+        traceback.print_exc()
         rc = 1
     write_reports(label)
     return rc

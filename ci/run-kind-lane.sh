@@ -55,6 +55,8 @@ export ATE_INGRESS_ALLOWED_SPIFFE_IDS=spiffe://cluster.local/ns/ate-e2e-router-c
 if [[ "$lane" == platform || "$lane" == platform-forward ]]; then
   # shellcheck source=ci/platform-slice.sh
   source ci/platform-slice.sh
+  # TEST's gates (spiritt-platform gitlab-ci/p2-substrate-maintenance-release.sh).
+  export ATE_PREVIEW=ExternalVolumes,PerTemplateSnapshotLocation
   printf '[registry."localhost:5001"]\n  http = true\n' > bin/gitlab-buildkitd.toml
   phase buildx docker buildx create --name substrate-e2e --use --driver docker-container --driver-opt network=host --buildkitd-config bin/gitlab-buildkitd.toml
   phase platform-fetch platform_fetch
