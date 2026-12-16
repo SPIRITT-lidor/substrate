@@ -20,4 +20,4 @@ echo "E2E_PHASE worker_pull seconds=$(($(date +%s)-start)) rc=0"
 docker run --rm -i --privileged --network host \
   --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
   --mount "type=bind,src=$CI_PROJECT_DIR,dst=$CI_PROJECT_DIR" \
-  -w "$CI_PROJECT_DIR" -e CI=true "$worker_image" bash ci/run-kind-lane.sh "$E2E_LANE"
+  -w "$CI_PROJECT_DIR" -e CI=true -e CI_JOB_TOKEN -e PLATFORM_SHA "$worker_image" bash ci/run-kind-lane.sh "$E2E_LANE"

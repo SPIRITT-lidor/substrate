@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 lane=${1:?Supply stock or upgrade}
-case "$lane" in stock|upgrade) ;; *) exit 2 ;; esac
+case "$lane" in stock|upgrade|platform|platform-forward) ;; *) exit 2 ;; esac
 worker_deadline=$((SECONDS + 38 * 60))
 phase() {
   local label=$1 start rc=0
@@ -52,6 +52,45 @@ phase nfs bash -euc '
 export IP_FAMILY=ipv4 E2E_ATENET_DATAPLANE=envoy ATE_ATENET_DATAPLANE=envoy
 export ATE_CREDENTIAL_PROVIDER='{"name":"k8s.io"}' ATE_PREVIEW='' E2E_SANDBOX_CLASS=''
 export ATE_INGRESS_ALLOWED_SPIFFE_IDS=spiffe://cluster.local/ns/ate-e2e-router-client/sa/router-client
+if [[ "$lane" == platform || "$lane" == platform-forward ]]; then
+  # shellcheck source=ci/platform-slice.sh
+  source ci/platform-slice.sh
+  printf '[registry."localhost:5001"]\n  http = true\n' > bin/gitlab-buildkitd.toml
+  phase buildx docker buildx create --name substrate-e2e --use --driver docker-container --driver-opt network=host --buildkitd-config bin/gitlab-buildkitd.toml
+  phase platform-fetch platform_fetch
+  accept_rc=0
+  if [[ "$lane" == platform ]]; then
+    phase cluster hack/create-kind-cluster.sh
+    phase control-plane go run ./cmd/ate-setup --kind deploy ate-system
+    phase csi-nfs go run ./cmd/ate-setup --kind setup csi nfs
+    phase demo-counter go run ./cmd/ate-setup --kind deploy demo counter
+    phase accept-branch platform_accept fresh branch || accept_rc=$?
+    platform_diagnostics branch
+  else
+    phase old-checkout git clone -q --depth 1 --branch v1.0.0-rc.1 https://github.com/agent-substrate/substrate.git /tmp/substrate-old
+    test "$(git -C /tmp/substrate-old rev-parse HEAD)" = f86fde9dfb5424c8d16f613de80469bdbef06541
+    phase cluster hack/create-kind-cluster.sh
+    # shellcheck disable=SC2016
+    phase install-old bash -euc 'new=$PWD; cd /tmp/substrate-old; "$new/.github/scripts/upgrade-e2e/install-old.sh" gvisor'
+    phase csi-nfs-old bash -euc 'cd /tmp/substrate-old; go run ./cmd/ate-setup --kind setup csi nfs'
+    phase accept-rc1 platform_accept fresh rc1 || accept_rc=$?
+    phase seed-rc1 platform_accept seed seed || accept_rc=$?
+    platform_diagnostics rc1
+    phase clear-image-cache clear_node_image_cache
+    upgrade_rc=0
+    phase upgrade-control-plane timeout 20m go run ./cmd/ate-setup --kind deploy ate-system || upgrade_rc=$?
+    platform_diagnostics after-upgrade
+    if ((upgrade_rc == 0)); then
+      phase upgrade-csi-nfs go run ./cmd/ate-setup --kind setup csi nfs || upgrade_rc=$?
+      phase upgrade-demo-counter go run ./cmd/ate-setup --kind deploy demo counter || upgrade_rc=$?
+      phase carry-seed platform_accept carry carry || accept_rc=$?
+      phase accept-branch platform_accept fresh branch || accept_rc=$?
+      platform_diagnostics branch
+    fi
+    ((upgrade_rc == 0)) || accept_rc=$upgrade_rc
+  fi
+  exit "$accept_rc"
+fi
 if [[ "$lane" == stock ]]; then
   printf '[registry."localhost:5001"]\n  http = true\n' > bin/gitlab-buildkitd.toml
   phase buildx docker buildx create --name substrate-e2e --use --driver docker-container --driver-opt network=host --buildkitd-config bin/gitlab-buildkitd.toml

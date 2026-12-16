@@ -1,0 +1,20 @@
+# Platform slice against kind Substrate (#5572). Runs spiritt-platform's
+# Substrate client at PLATFORM_SHA against Substrate built from this commit.
+platform-kind-accept:
+  extends: .kind-e2e
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "5572-platform-kind"'
+    - if: '$CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "parent_pipeline"'
+  variables:
+    E2E_LANE: platform
+
+# rc.1 -> this commit, the forward path of test-cutover.md in miniature.
+platform-kind-forward:
+  extends: .kind-e2e
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "5572-platform-kind"'
+    - if: '$CI_PIPELINE_SOURCE == "pipeline" && $PLATFORM_FORWARD == "true"'
+  timeout: 60m
+  variables:
+    E2E_LANE: platform-forward
+    RUNNER_SCRIPT_TIMEOUT: 57m
