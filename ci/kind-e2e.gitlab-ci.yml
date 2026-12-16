@@ -1,0 +1,35 @@
+.kind-e2e:
+  image: docker:28.5.2-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d
+  services:
+    - name: docker:28.5.2-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
+      alias: docker
+      command: ["--mtu=1400"]
+  tags: [saas-linux-large-amd64]
+  timeout: 45m
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+    HEALTHCHECK_TCP_PORT: "2375"
+    RUNNER_SCRIPT_TIMEOUT: 42m
+  script:
+    - sh ci/run-kind-job.sh
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [_artifacts/]
+    reports:
+      junit: _artifacts/*.xml
+
+kind-e2e-gvisor:
+  extends: .kind-e2e
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  variables:
+    E2E_LANE: stock
+
+kind-upgrade-e2e-gvisor:
+  extends: .kind-e2e
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "5572-kind-e2e-ci" && ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api")'
+  variables:
+    E2E_LANE: upgrade
