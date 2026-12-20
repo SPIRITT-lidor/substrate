@@ -239,3 +239,60 @@ func TestGetWorkloadStatsStoresItsSample(t *testing.T) {
 		t.Error("the keyed read's sample is not the one the cache serves")
 	}
 }
+
+// TestSweepWritesVolumeRecordsBesidePeriodic pins that a sweep reads the
+// actor's external volumes directory and writes one volume record per volume
+// after the periodic usage record, with the same kind.
+func TestSweepWritesVolumeRecordsBesidePeriodic(t *testing.T) {
+	s := newStatsService(t, healthyCgroup)
+	rec := withUsageRecorder(s)
+	h := hostWithEpoch(s, time.Unix(1700, 0), true)
+	h.volumesDir = "/actors/a/volumes"
+	var readDir string
+	s.readActorVolumes = func(_ context.Context, dir string) []workerstats.VolumeSample {
+		readDir = dir
+		return []workerstats.VolumeSample{
+			{Name: "home", Source: "10.0.0.2:/share1", UsedBytes: 8 << 30, CapacityBytes: 10 << 30, ObservedAt: time.Unix(1800, 0)},
+		}
+	}
+
+	s.sweepUsage(context.Background())
+	if readDir != h.volumesDir {
+		t.Errorf("read volumes under %q, want %q", readDir, h.volumesDir)
+	}
+	want := []string{ateattr.StatsKindPeriodic, ateattr.StatsKindPeriodic}
+	if got := rec.Kinds(); !slices.Equal(got, want) {
+		t.Fatalf("records = %v, want %v", got, want)
+	}
+	if got := rec.Value(0, string(ateattr.VolumeNameKey)); got != "" {
+		t.Errorf("usage record carries volume name %q, want none", got)
+	}
+	for key, want := range map[string]string{
+		string(ateattr.ActorUIDKey):            testActor.UID,
+		string(ateattr.VolumeNameKey):          "home",
+		string(ateattr.VolumeSourceKey):        "10.0.0.2:/share1",
+		string(ateattr.StatsVolumeUsedKey):     "8589934592",
+		string(ateattr.StatsVolumeCapacityKey): "10737418240",
+	} {
+		if got := rec.Value(1, key); got != want {
+			t.Errorf("volume record %s = %q, want %q", key, got, want)
+		}
+	}
+}
+
+// TestSweepSkipsVolumesBeforeInitial pins that no volume is read for an actor
+// whose initial reading has not run.
+func TestSweepSkipsVolumesBeforeInitial(t *testing.T) {
+	s := newStatsService(t, healthyCgroup)
+	rec := withUsageRecorder(s)
+	h := hostWithEpoch(s, time.Unix(1700, 0), false)
+	h.volumesDir = "/actors/a/volumes"
+	s.readActorVolumes = func(context.Context, string) []workerstats.VolumeSample {
+		t.Error("read volumes of an actor not yet sampling")
+		return nil
+	}
+	s.sweepUsage(context.Background())
+	if got := rec.Kinds(); len(got) != 0 {
+		t.Errorf("records = %v, want none", got)
+	}
+}

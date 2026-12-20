@@ -60,6 +60,9 @@ type hostedActor struct {
 	memoryBytes int64
 	// memory kills the sandbox once it is stuck at its memory.high.
 	memory cgroup.MemoryGuard
+	// volumesDir holds one mount point per external volume, as ActorDirs
+	// names it. Set with network, under actorsMu.
+	volumesDir string
 }
 
 // admitActor reserves capacity before network setup. An actor that is already
@@ -127,6 +130,7 @@ func (s *AteWorkerService) hostActor(ctx context.Context, attribution resources.
 
 	s.actorsMu.Lock()
 	hosted.network = session
+	hosted.volumesDir = actorDirs.GetExternalVolumeMountsDir()
 	s.actorsMu.Unlock()
 	return hosted, nil
 }

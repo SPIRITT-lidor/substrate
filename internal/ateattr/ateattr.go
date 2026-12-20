@@ -205,6 +205,20 @@ const (
 	StatsCPUTimeKey          = attribute.Key("ate.stats.cpu.time")
 )
 
+// Keys of the actor volume usage record. Logs only, as the actor usage record:
+// they are only ever recorded beside actor identity. VolumeNameKey is the name
+// the ActorTemplate gave the volume. VolumeSourceKey is the mount source the
+// worker's mount table gives for it, such as server:/export for NFS: it names
+// the volume independent of the actor, so two actors that mount one volume
+// report the same source. The two stats keys are bytes, from statfs(2) of the
+// mount, as df(1) reports them.
+const (
+	VolumeNameKey          = attribute.Key("ate.volume.name")
+	VolumeSourceKey        = attribute.Key("ate.volume.source")
+	StatsVolumeUsedKey     = attribute.Key("ate.stats.volume.used")
+	StatsVolumeCapacityKey = attribute.Key("ate.stats.volume.capacity")
+)
+
 // SandboxOOMKillsKey is memory.events' oom_kill for the sandbox cgroup leaf, on
 // the record ateworker-gvisor writes when a hosted actor's sandbox has no process
 // left. Logs only: it is only ever recorded beside actor identity.

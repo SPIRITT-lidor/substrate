@@ -789,6 +789,42 @@ groups:
           of the highest value in each. The unit is that of the instrument
           ate.actor.stats.cpu.time, thus one query serves both signals.
         examples: [1.5]
+      - id: ate.stats.volume.used
+        stability: development
+        type: int
+        brief: The space used on a mounted volume, in bytes.
+        note: >
+          Logs only. From statfs(2) of the mount: total blocks less free
+          blocks, times the fragment size, as df(1) computes it.
+        examples: [5368709120]
+      - id: ate.stats.volume.capacity
+        stability: development
+        type: int
+        brief: The size of a mounted volume, in bytes.
+        note: >
+          Logs only. From statfs(2) of the mount: total blocks times the
+          fragment size. For a network file system this is the size the server
+          reports for the export, which can differ from a provisioned quota.
+        examples: [10737418240]
+
+  - id: registry.ate.volume
+    type: attribute_group
+    brief: The labels of an external volume that an actor mounts.
+    attributes:
+      - id: ate.volume.name
+        stability: development
+        type: string
+        brief: The name the ActorTemplate gave the volume.
+        note: Logs only. It is only ever recorded beside actor identity.
+        examples: [home]
+      - id: ate.volume.source
+        stability: development
+        type: string
+        brief: The mount source of the volume, as the mount table of the worker gives it.
+        note: >
+          Logs only. Unbounded. It names the volume independent of the actor
+          that mounts it, such as server:/export for NFS.
+        examples: ["10.0.0.2:/share1"]
 
   - id: registry.ate.deviation
     type: attribute_group

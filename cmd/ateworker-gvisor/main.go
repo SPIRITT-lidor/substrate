@@ -435,6 +435,9 @@ type AteWorkerService struct {
 	// stats handlers' lock-free read, the way containerStatsReader does for the
 	// micro-VM runtime. nil means the real read.
 	readSandboxCgroup func(dir string) (cgroupstats.Sample, error)
+	// readActorVolumes overrides workerstats.ReadVolumes when set. Only tests
+	// set it.
+	readActorVolumes func(ctx context.Context, dir string) []workerstats.VolumeSample
 
 	// terminateDead overrides terminateWorkload for a sandbox that died, when
 	// set. Only tests set it: the real teardown needs the tunnel. nil means

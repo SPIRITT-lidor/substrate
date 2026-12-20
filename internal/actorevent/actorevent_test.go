@@ -63,6 +63,21 @@ func crashedAttrs() []slog.Attr {
 		slog.String(string(ateattr.ActorStateKey), ateattr.ActorStateCrashed))
 }
 
+// volumeUsageSampledAttrs carries every VolumeUsageSampled key with a
+// plausible value.
+func volumeUsageSampledAttrs() []slog.Attr {
+	return append(ateattr.ActorLogAttrs(testAttribution()),
+		slog.String(string(ateattr.WorkerPoolNamespaceKey), "ate-system"),
+		slog.String(string(ateattr.WorkerPoolNameKey), "default"),
+		slog.String(string(ateattr.SandboxClassKey), "gvisor"),
+		slog.String(string(ateattr.StatsKindKey), ateattr.StatsKindPeriodic),
+		slog.Int64(string(ateattr.ActorEpochKey), 1_699_999_990_000_000_000),
+		slog.String(string(ateattr.VolumeNameKey), "home"),
+		slog.String(string(ateattr.VolumeSourceKey), "10.0.0.2:/share1"),
+		slog.Uint64(string(ateattr.StatsVolumeUsedKey), 8<<30),
+		slog.Uint64(string(ateattr.StatsVolumeCapacityKey), 10<<30))
+}
+
 // usageSampledAttrs carries every UsageSampled key with a plausible value.
 func usageSampledAttrs() []slog.Attr {
 	return append(ateattr.ActorLogAttrs(testAttribution()),
@@ -303,6 +318,7 @@ func TestLogWritesOneCopy(t *testing.T) {
 		{"state changed", StateChanged, stateChangedAttrs(ateattr.ActorStateRunning)},
 		{"crashed", Crashed, crashedAttrs()},
 		{"usage sampled", UsageSampled, usageSampledAttrs()},
+		{"volume usage sampled", VolumeUsageSampled, volumeUsageSampledAttrs()},
 	}
 
 	for _, tt := range tests {

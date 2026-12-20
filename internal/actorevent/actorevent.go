@@ -87,9 +87,10 @@ var identityKeys = []string{
 	string(ateattr.TemplateNameKey),
 }
 
-// Three names. A crash is its own because it has a different severity; there
+// Four names. A crash is its own because it has a different severity; there
 // is no name per state, because ate.actor.state already says which transition
-// happened. UsageSampled is the workers' measurement record.
+// happened. UsageSampled and VolumeUsageSampled are the workers' measurement
+// records.
 var (
 	StateChanged = Event{
 		Name:     "ate.actor.state_changed",
@@ -129,11 +130,31 @@ var (
 			string(ateattr.StatsCPUTimeKey),
 		},
 	}
+
+	// VolumeUsageSampled is the workers' measurement of one external volume
+	// an actor mounts, written beside its periodic UsageSampled record. An
+	// actor can mount several volumes, so each has a record of its own rather
+	// than a key set on the actor's.
+	VolumeUsageSampled = Event{
+		Name:     "ate.actor.volume_usage_sampled",
+		Body:     "Actor volume usage sampled",
+		Severity: log.SeverityInfo,
+		Keys: append(append([]string{}, identityKeys...),
+			string(ateattr.WorkerPoolNamespaceKey),
+			string(ateattr.WorkerPoolNameKey),
+			string(ateattr.SandboxClassKey),
+			string(ateattr.StatsKindKey),
+			string(ateattr.ActorEpochKey),
+			string(ateattr.VolumeNameKey),
+			string(ateattr.VolumeSourceKey),
+			string(ateattr.StatsVolumeUsedKey),
+			string(ateattr.StatsVolumeCapacityKey)),
+	}
 )
 
 // events is the whole vocabulary, which the registry test walks. An event left
 // out of it is never checked against docs/metrics/registry/events.yaml.
-var events = []Event{StateChanged, Crashed, UsageSampled}
+var events = []Event{StateChanged, Crashed, UsageSampled, VolumeUsageSampled}
 
 // BuildRecord turns the stdout record into its OTLP form. Attributes carry
 // everything machine-readable, so the body stays the display string.

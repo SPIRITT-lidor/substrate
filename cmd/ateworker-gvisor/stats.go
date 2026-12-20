@@ -32,6 +32,7 @@ import (
 	"go.ate.dev/substrate/internal/ocispec"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/resources"
+	"go.ate.dev/substrate/internal/workerstats"
 )
 
 // defaultCgroupRoot is the worker pod's own cgroup scope. The worker runs in a
@@ -182,8 +183,26 @@ func (s *AteWorkerService) sweepUsage(ctx context.Context) {
 		if raw.Empty { // a failed read returns a zero Sample
 			s.warnDeadSandbox(ctx, h, raw)
 		}
-		h.usage.Periodic(sample, func() { s.usage.Emit(ctx, ateattr.StatsKindPeriodic, sample) })
+		// Read before Periodic: statfs can block on a network mount, and
+		// Periodic's write runs under the activation's lock.
+		volumes := s.readVolumes(ctx, h)
+		h.usage.Periodic(sample, func() {
+			s.usage.Emit(ctx, ateattr.StatsKindPeriodic, sample)
+			s.usage.EmitVolumes(ctx, ateattr.StatsKindPeriodic, sample, volumes)
+		})
 	}
+}
+
+// readVolumes reads the external volumes mounted for h.
+func (s *AteWorkerService) readVolumes(ctx context.Context, h *hostedActor) []workerstats.VolumeSample {
+	s.actorsMu.Lock()
+	dir := h.volumesDir
+	s.actorsMu.Unlock()
+	read := s.readActorVolumes
+	if read == nil {
+		read = workerstats.ReadVolumes
+	}
+	return read(ctx, dir)
 }
 
 // recordInitial samples a new activation once its sandbox is up and writes its

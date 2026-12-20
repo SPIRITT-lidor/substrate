@@ -173,6 +173,10 @@ func TestKeySpellings(t *testing.T) {
 		{SchedulerOutcomeKey, "ate.scheduler.outcome"},
 		{ErrorTypeKey, "error.type"},
 		{OTLPRelayKey, "ate.otlp.relay"},
+		{VolumeNameKey, "ate.volume.name"},
+		{VolumeSourceKey, "ate.volume.source"},
+		{StatsVolumeUsedKey, "ate.stats.volume.used"},
+		{StatsVolumeCapacityKey, "ate.stats.volume.capacity"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.want, func(t *testing.T) {
