@@ -28,6 +28,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/e2e"
@@ -306,5 +307,73 @@ func TestExitWhileRunningAndWhileASuspendIsPending(t *testing.T) {
 			got, seen, ok := e.waitState(t, ref, 3*time.Minute, ateapi.ActorState_ACTOR_STATE_CRASHED, ateapi.ActorState_ACTOR_STATE_SUSPENDED)
 			t.Logf("RESULT exit 1 (%s): call=%d err=%v states=%v final=%v terminal=%v crash=%v", tc.name, code, err, seen, got.GetStatus().GetState(), ok, got.GetStatus().GetCrash())
 		})
+	}
+}
+
+// deletePods deletes the ate-system pods whose name starts with prefix.
+func (e *env) deletePods(t *testing.T, prefix string) []string {
+	t.Helper()
+	pods, err := e.clients.K8s.CoreV1().Pods("ate-system").List(e.ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("listing ate-system pods: %v", err)
+	}
+	var names []string
+	for _, p := range pods.Items {
+		if strings.HasPrefix(p.Name, prefix) {
+			if err := e.clients.K8s.CoreV1().Pods("ate-system").Delete(e.ctx, p.Name, metav1.DeleteOptions{}); err != nil {
+				t.Logf("deleting %s: %v", p.Name, err)
+				continue
+			}
+			names = append(names, p.Name)
+		}
+	}
+	return names
+}
+
+// Sandbox 4: atelet, then ate-api, restarts while a synchronous self-suspend
+// is in flight. A repeated suspend finishes one left SUSPENDING.
+func TestSelfSuspendWhileAControlPlaneHopRestarts(t *testing.T) {
+	e := setup(t)
+	for _, prefix := range []string{"atelet", "ateapi", "ate-api"} {
+		t.Run(prefix, func(t *testing.T) {
+			ref := e.create(t, "selfsuspend-restart-"+prefix)
+			e.resume(t, ref)
+			r, err := e.selfSuspend(t, ref, "mode=sync")
+			deleted := e.deletePods(t, prefix)
+			if len(deleted) == 0 {
+				t.Skipf("no ate-system pod named %s*", prefix)
+			}
+			got, seen, ok := e.waitState(t, ref, 4*time.Minute, ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_CRASHED)
+			t.Logf("RESULT restart %s (%v): answer=%v err=%v states=%v final=%v terminal=%v snapshot=%s crash=%v", prefix, deleted, r.Codes, err, seen, got.GetStatus().GetState(), ok, lastSnapshot(got), got.GetStatus().GetCrash())
+			if got.GetStatus().GetState() == ateapi.ActorState_ACTOR_STATE_SUSPENDING {
+				_, err := e2e.RetryAborted(t, e.ctx, e.clients.SubstrateAPI.SuspendActor, &ateapi.SuspendActorRequest{Actor: ref})
+				again, seen2, _ := e.waitState(t, ref, 3*time.Minute, ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_CRASHED)
+				t.Logf("RESULT restart %s repeat suspend: err=%v states=%v final=%v", prefix, err, seen2, again.GetStatus().GetState())
+			}
+		})
+	}
+}
+
+// Sandbox 1, second half: a synchronous self-suspend leaves a durable snapshot
+// that restores after the first worker pod is deleted.
+func TestSyncSelfSuspendRestoresAfterTheWorkerIsGone(t *testing.T) {
+	e := setup(t)
+	ref := e.create(t, "selfsuspend-durable")
+	first := e.resume(t, ref).GetStatus().GetWorkerAssignment()
+	r, err := e.selfSuspend(t, ref, "mode=sync")
+	got, seen, _ := e.waitState(t, ref, 3*time.Minute, ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_CRASHED)
+	if got.GetStatus().GetState() != ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Fatalf("sync self-suspend ended %v (states %v, answer %v %v)", got.GetStatus().GetState(), seen, r.Codes, err)
+	}
+	if err := e.clients.K8s.CoreV1().Pods(first.GetWorkerNamespace()).Delete(e.ctx, first.GetWorkerPod(), metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("deleting worker pod %s: %v", first.GetWorkerPod(), err)
+	}
+	time.Sleep(15 * time.Second)
+	a := e.resume(t, ref)
+	second := a.GetStatus().GetWorkerAssignment()
+	info := e.info(t, ref)
+	t.Logf("RESULT durable restore: snapshot=%s first pod=%s second pod=%s state=%v activation=%q", lastSnapshot(got), first.GetWorkerPod(), second.GetWorkerPod(), a.GetStatus().GetState(), info.Activation)
+	if second.GetWorkerPod() == first.GetWorkerPod() || a.GetStatus().GetState() != ateapi.ActorState_ACTOR_STATE_RUNNING {
+		t.Errorf("restore on %s (first %s), state %v; want another pod, RUNNING", second.GetWorkerPod(), first.GetWorkerPod(), a.GetStatus().GetState())
 	}
 }
