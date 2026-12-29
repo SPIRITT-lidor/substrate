@@ -29,7 +29,7 @@ kind-e2e-gvisor:
   # #7788 sandbox: one kind cluster per selection, in parallel.
   parallel:
     matrix:
-      - E2E_JOB: [skew-old-atelet, skew-old-ateapi, skew-old-worker, skew-old-worker-atelet]
+      - E2E_JOB: [relisten]
 
 kind-upgrade-e2e-gvisor:
   extends: .kind-e2e

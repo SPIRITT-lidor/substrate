@@ -37,6 +37,7 @@ func recordActivation(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if v := r.Header.Get("Activation-Id"); v != "" {
 			activation.Store(v)
+			onWakeupProbe(v)
 		}
 		next(w, r)
 	}

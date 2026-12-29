@@ -17,6 +17,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -35,15 +36,28 @@ const gatedPort = 9099
 var (
 	gateAccept atomic.Bool
 	gateRead   atomic.Bool
-	gateLn     *net.TCPListener
+	gateLn     *net.TCPListener // guarded by gateMu
+	gateConns  = map[net.Conn]struct{}{}
 	gateMu     sync.Mutex
 	gateEvents []gateEvent
 	gateSeq    atomic.Int64
+
+	// relistenArmed: at the first wakeup probe whose Activation-Id differs
+	// from relistenFrom, close the listener and every open connection,
+	// listen afresh on the same port, open the gate, then answer the probe.
+	relistenArmed atomic.Bool
+	relistenFrom  atomic.Value
+	// autoReopen: open the gate as soon as the process sees a wall-clock
+	// jump (it was restored), before any wakeup probe: a process that never
+	// closed its gate.
+	autoReopen atomic.Bool
+	// lastProbeActivation is the Activation-Id of the last logged probe.
+	lastProbeActivation atomic.Value
 )
 
 type gateEvent struct {
 	Seq    int64  `json:"seq"`
-	Kind   string `json:"kind"` // accept, run, readerr
+	Kind   string `json:"kind"` // accept, run, readerr, probe, relisten, restored, reopen
 	ID     string `json:"id,omitempty"`
 	Nonce  string `json:"nonce,omitempty"`
 	Remote string `json:"remote,omitempty"`
@@ -69,26 +83,137 @@ func startGated() {
 		log.Printf("probe: gated listener: %v", err)
 		return
 	}
+	gateMu.Lock()
 	gateLn = ln
-	go func() {
-		for {
-			for !gateAccept.Load() {
-				time.Sleep(20 * time.Millisecond)
-			}
-			c, err := ln.Accept()
-			if err != nil {
-				// The deadline that /gate sets to stop accept() lands here.
-				time.Sleep(20 * time.Millisecond)
-				continue
-			}
-			gateLog(gateEvent{Kind: "accept", Remote: c.RemoteAddr().String()})
-			go serveGated(c)
+	gateMu.Unlock()
+	go acceptGated(ln)
+	go watchRestore()
+}
+
+func currentGateLn() *net.TCPListener {
+	gateMu.Lock()
+	defer gateMu.Unlock()
+	return gateLn
+}
+
+func acceptGated(ln *net.TCPListener) {
+	for {
+		for !gateAccept.Load() {
+			time.Sleep(20 * time.Millisecond)
 		}
-	}()
+		c, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// The deadline that /gate sets to stop accept() lands here.
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		gateMu.Lock()
+		if gateLn != ln {
+			// Accepted on a listener that relisten has just replaced.
+			gateMu.Unlock()
+			gateLog(gateEvent{Kind: "accept-on-old-listener", Remote: c.RemoteAddr().String()})
+			c.Close()
+			return
+		}
+		gateConns[c] = struct{}{}
+		gateMu.Unlock()
+		gateLog(gateEvent{Kind: "accept", Remote: c.RemoteAddr().String()})
+		go serveGated(c)
+	}
+}
+
+// watchRestore logs a wall-clock jump, which is how the process sees that
+// it was restored, and with autoReopen opens the gate at once.
+func watchRestore() {
+	prev := time.Now().Round(0)
+	for {
+		time.Sleep(10 * time.Millisecond)
+		now := time.Now().Round(0)
+		if gap := now.Sub(prev); gap > time.Second {
+			gateLog(gateEvent{Kind: "restored", Err: fmt.Sprintf("wall-clock jump %v", gap.Round(time.Millisecond))})
+			if autoReopen.Load() {
+				openGate()
+				gateLog(gateEvent{Kind: "reopen", Err: "gate opened at restore, before any probe"})
+			}
+		}
+		prev = now
+	}
+}
+
+func openGate() {
+	gateRead.Store(true)
+	gateAccept.Store(true)
+	if ln := currentGateLn(); ln != nil {
+		_ = ln.SetDeadline(time.Time{})
+	}
+}
+
+// onWakeupProbe runs before the wakeup probe is answered.
+func onWakeupProbe(act string) {
+	if act == "" {
+		return
+	}
+	if prev, _ := lastProbeActivation.Load().(string); prev != act {
+		lastProbeActivation.Store(act)
+		gateLog(gateEvent{Kind: "probe", ID: act})
+	}
+	from, _ := relistenFrom.Load().(string)
+	if act == from || !relistenArmed.CompareAndSwap(true, false) {
+		return
+	}
+	start := time.Now()
+	closed, err := relisten()
+	msg := fmt.Sprintf("closed listener and %d connections, listening afresh in %v", closed, time.Since(start).Round(time.Microsecond))
+	if err != nil {
+		msg += "; error: " + err.Error()
+	}
+	gateLog(gateEvent{Kind: "relisten", ID: act, Err: msg})
+}
+
+// relisten closes the listener and every open connection, listens afresh
+// on the same port and opens the gate.
+func relisten() (int, error) {
+	gateMu.Lock()
+	old := gateLn
+	conns := gateConns
+	gateConns = map[net.Conn]struct{}{}
+	gateLn = nil
+	gateMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	for c := range conns {
+		_ = c.Close()
+	}
+	var ln *net.TCPListener
+	var err error
+	for range 100 {
+		if ln, err = net.ListenTCP("tcp", &net.TCPAddr{Port: gatedPort}); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		return len(conns), err
+	}
+	gateMu.Lock()
+	gateLn = ln
+	gateMu.Unlock()
+	go acceptGated(ln)
+	openGate()
+	return len(conns), nil
 }
 
 func serveGated(c net.Conn) {
-	defer c.Close()
+	defer func() {
+		gateMu.Lock()
+		delete(gateConns, c)
+		gateMu.Unlock()
+		c.Close()
+	}()
 	for !gateRead.Load() {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -116,7 +241,8 @@ func serveGated(c net.Conn) {
 	}
 }
 
-// gate sets accept=0|1 and read=0|1. accept=0 also kicks a pending accept()
+// gate sets accept=0|1 and read=0|1, relisten=1 (arm relisten at the next
+// new activation's wakeup probe) and autoreopen=1. accept=0 also kicks a pending accept()
 // with a past deadline, so none is in flight.
 func gate(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -126,13 +252,20 @@ func gate(w http.ResponseWriter, r *http.Request) {
 	if v := q.Get("accept"); v != "" {
 		on := v == "1"
 		gateAccept.Store(on)
-		if gateLn != nil {
+		if ln := currentGateLn(); ln != nil {
 			if on {
-				_ = gateLn.SetDeadline(time.Time{})
+				_ = ln.SetDeadline(time.Time{})
 			} else {
-				_ = gateLn.SetDeadline(time.Now())
+				_ = ln.SetDeadline(time.Now())
 			}
 		}
+	}
+	if v := q.Get("relisten"); v != "" {
+		relistenFrom.Store(currentActivation())
+		relistenArmed.Store(v == "1")
+	}
+	if v := q.Get("autoreopen"); v != "" {
+		autoReopen.Store(v == "1")
 	}
 	if q.Get("reset") == "1" {
 		gateMu.Lock()
