@@ -19,10 +19,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -118,4 +121,43 @@ func selfSuspend(w http.ResponseWriter, r *http.Request) {
 			os.Exit(c)
 		}
 	}
+}
+
+// onSIGTERM is what the probe does on SIGTERM: "" dies as before, "sync"
+// self-suspends synchronously and waits, "ignore" keeps running.
+var onSIGTERM atomic.Value
+
+// armSIGTERM sets onSIGTERM from ?mode=.
+func armSIGTERM(w http.ResponseWriter, r *http.Request) {
+	onSIGTERM.Store(r.URL.Query().Get("mode"))
+	w.WriteHeader(http.StatusOK)
+}
+
+func watchSIGTERM() {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTERM)
+	go func() {
+		for range ch {
+			mode, _ := onSIGTERM.Load().(string)
+			log.Printf("probe: SIGTERM, mode %q", mode)
+			switch mode {
+			case "ignore":
+				continue
+			case "sync":
+				endpoint := cmp.Or(os.Getenv("ATE_ENDPOINT"), "http://169.254.17.1:8")
+				req, _ := http.NewRequest(http.MethodPut, endpoint+"/v1/suspend", strings.NewReader(`{"mode":"DURABILITY_MODE_SYNCHRONOUS"}`))
+				req.Header.Set("Activation-Id", currentActivation())
+				resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+				if err != nil {
+					log.Printf("probe: self-suspend at SIGTERM: %v", err)
+				} else {
+					log.Printf("probe: self-suspend at SIGTERM: %d", resp.StatusCode)
+					resp.Body.Close()
+				}
+				continue
+			}
+			signal.Reset(syscall.SIGTERM)
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		}
+	}()
 }

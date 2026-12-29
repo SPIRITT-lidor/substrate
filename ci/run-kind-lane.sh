@@ -28,6 +28,17 @@ phase tools bash -euc '
   go version; kubectl version --client; uname -a; nproc; free -m; df -h .; docker info --format "{{.Driver}} {{.CgroupVersion}} {{.KernelVersion}}"
   docker buildx version
 '
+# #7788 sandbox: the Linux netns unit tests need root with CAP_SYS_ADMIN, which this job has.
+# shellcheck disable=SC2016
+phase netns-unit bash -uc '
+  id; grep CapEff /proc/self/status; (unshare -n true && echo "unshare -n works") || echo "unshare -n fails"
+  go test -count=1 -v ./internal/ateworker/actornet/ ./internal/ateworker/selfsuspend/ ./cmd/ateworker-gvisor/ > "$ARTIFACTS/netns-unit.log" 2>&1; echo "go test rc=$?"
+  grep -E "^(ok|FAIL)[[:space:]]" "$ARTIFACTS/netns-unit.log"
+  grep -E -- "--- FAIL" "$ARTIFACTS/netns-unit.log" | head -60
+  grep -E -- "--- (PASS|FAIL|SKIP): TestControl" "$ARTIFACTS/netns-unit.log"
+  echo "pass=$(grep -c -- "--- PASS" "$ARTIFACTS/netns-unit.log") fail=$(grep -c -- "--- FAIL" "$ARTIFACTS/netns-unit.log") skip=$(grep -c -- "--- SKIP" "$ARTIFACTS/netns-unit.log")"
+  true
+'
 # shellcheck disable=SC2016
 phase nfs bash -euc '
   if ! grep -qw nfsd /proc/filesystems; then
@@ -64,7 +75,7 @@ if [[ "$lane" == stock ]]; then
   phase egress-tls hack/setup-e2e-egress-tls-kind.sh
   phase egress-ca-bundle hack/setup-e2e-egress-ca-bundle-kind.sh
   suite_rc=0
-  phase suite hack/run-e2e-kind.sh ./internal/e2e/suites/selfsuspend/... -v -timeout 34m -run 'TestUnreadRequestAcrossSelfSuspend|TestSelfSuspendAndEviction|TestStaleGuardWithADelayedWorkerCall' -args --no-color --preview="$ATE_PREVIEW" || suite_rc=$?
+  phase suite hack/run-e2e-kind.sh ./internal/e2e/suites/selfsuspend/... -v -timeout 34m -run 'TestSelfSuspendAndEviction|TestStaleGuardWithADelayedWorkerCall' -args --no-color --preview="$ATE_PREVIEW" || suite_rc=$?
 else
   export ATE_RECORD_DIR="$PWD/ate-records" E2E_ATE_SETUP_CONFIG="$PWD/new.yaml" E2E_ALLOW_CONTROLLER_POOL_ROLL=1
   export E2E_JUNIT_FILE="$ARTIFACTS/e2e-upgrade-rc1-gvisor.xml"

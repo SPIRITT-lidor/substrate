@@ -62,8 +62,10 @@ func (lt *logTail) lines(t *testing.T, uid string) []string {
 	defer lt.mu.Unlock()
 	var out []string
 	for line := range strings.SplitSeq(lt.last, "\n") {
-		if strings.Contains(line, uid) || strings.Contains(line, "graceful shutdown") || strings.Contains(line, "Shutting down") ||
-			strings.Contains(line, "self-suspend") || strings.Contains(line, "SIGTERM") {
+		if strings.Contains(line, "graceful shutdown") || strings.Contains(line, "Shutting down") || strings.Contains(line, "Giving up") ||
+			strings.Contains(line, "elf-suspend") || strings.Contains(line, "SIGTERM") || strings.Contains(line, "SANDBOX") ||
+			strings.Contains(line, `"msg":"Actor`) || strings.Contains(line, "draining") ||
+			(strings.Contains(line, uid) && (strings.Contains(line, "Handle RPC") || strings.Contains(line, "rror"))) {
 			if len(line) > 400 {
 				line = line[:400]
 			}
@@ -81,37 +83,38 @@ func (lt *logTail) lines(t *testing.T, uid string) []string {
 func TestSelfSuspendAndEviction(t *testing.T) {
 	e := setup(t)
 	for _, tc := range []struct {
-		name        string
-		deleteFirst bool
+		name, arm, query string
 	}{
-		{"sigterm-during-sync-self-suspend", false},
-		{"self-suspend-after-sigterm", true},
+		// The self-suspend's checkpoint starts before SIGTERM.
+		{"sigterm-during-sync-self-suspend", "", "mode=sync"},
+		// The actor self-suspends (sync) when it gets SIGTERM.
+		{"actor-self-suspends-at-sigterm", "sync", ""},
+		// 202, then SIGTERM, then the worker's delayed call (sandbox hook, 3 s).
+		{"sigterm-before-the-worker-call", "ignore", "mode=sync&delay=3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ref := e.create(t, "evict-"+map[bool]string{false: "during", true: "after"}[tc.deleteFirst])
+			ref := e.create(t, "evict-"+strings.SplitN(tc.name, "-", 2)[0]+"-"+tc.arm)
 			a := e.resume(t, ref)
 			w := a.GetStatus().GetWorkerAssignment()
 			uid := a.GetMetadata().GetUid()
+			e.info(t, ref) // the probe has seen its activation
+			if tc.arm != "" {
+				if code, err := e.call(ref, "/onsigterm?mode="+tc.arm, nil); err != nil || code != http.StatusOK {
+					t.Fatalf("arming SIGTERM: %d %v", code, err)
+				}
+			}
 			lt := e.tailWorker(w)
 			time.Sleep(time.Second)
-			del := func() time.Time {
-				if err := e.clients.K8s.CoreV1().Pods(w.GetWorkerNamespace()).Delete(e.ctx, w.GetWorkerPod(), metav1.DeleteOptions{}); err != nil {
-					t.Errorf("deleting worker pod: %v", err)
-				}
-				return time.Now()
-			}
 			var r suspendResult
 			var err error
-			var tDel time.Time
 			start := time.Now()
-			if tc.deleteFirst {
-				tDel = del()
-				time.Sleep(300 * time.Millisecond)
-				r, err = e.selfSuspend(t, ref, "mode=sync")
-			} else {
-				r, err = e.selfSuspend(t, ref, "mode=sync")
-				tDel = del()
+			if tc.query != "" {
+				r, err = e.selfSuspend(t, ref, tc.query)
 			}
+			if derr := e.clients.K8s.CoreV1().Pods(w.GetWorkerNamespace()).Delete(e.ctx, w.GetWorkerPod(), metav1.DeleteOptions{}); derr != nil {
+				t.Errorf("deleting worker pod: %v", derr)
+			}
+			tDel := time.Now()
 			got, seen, ok := e.waitState(t, ref, 5*time.Minute, ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_CRASHED)
 			t.Logf("RESULT eviction %s: pod=%s answer=%v err=%v delete at +%v states=%v final=%v terminal=%v after %v snapshot=%s crash=%v",
 				tc.name, w.GetWorkerPod(), r.Codes, err, tDel.Sub(start).Round(10*time.Millisecond), seen, got.GetStatus().GetState(), ok,
@@ -120,7 +123,7 @@ func TestSelfSuspendAndEviction(t *testing.T) {
 				t.Logf("RESULT eviction %s worker log: %s", tc.name, l)
 			}
 			if got.GetStatus().GetState() == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
-				time.Sleep(10 * time.Second)
+				time.Sleep(15 * time.Second)
 				b := e.resume(t, ref)
 				info, ierr := e.call(ref, "/activation", nil)
 				t.Logf("RESULT eviction %s resume: state=%v pod=%s (first %s) call=%d %v", tc.name, b.GetStatus().GetState(), b.GetStatus().GetWorkerAssignment().GetWorkerPod(), w.GetWorkerPod(), info, ierr)
@@ -139,15 +142,27 @@ func TestStaleGuardWithADelayedWorkerCall(t *testing.T) {
 	uid := a.GetMetadata().GetUid()
 	old := e.info(t, ref).Activation
 	start := time.Now()
-	r, err := e.selfSuspend(t, ref, "mode=sync&delay=25")
-	if _, serr := e2e.RetryAborted(t, e.ctx, e.clients.SubstrateAPI.SuspendActor, &ateapi.SuspendActorRequest{Actor: ref}); serr != nil {
-		t.Fatalf("SuspendActor: %v", serr)
+	r, err := e.selfSuspend(t, ref, "mode=sync&delay=90")
+	// Suspend and resume until the new activation lands on the first pod, so
+	// the late call reaches the activation check, not the hosting check.
+	var b *ateapi.Actor
+	var seen1 []string
+	tries := 0
+	for tries < 12 && time.Since(start) < 75*time.Second {
+		tries++
+		if _, serr := e2e.RetryAborted(t, e.ctx, e.clients.SubstrateAPI.SuspendActor, &ateapi.SuspendActorRequest{Actor: ref}); serr != nil {
+			t.Fatalf("SuspendActor: %v", serr)
+		}
+		_, seen1, _ = e.waitState(t, ref, 2*time.Minute, ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+		b = e.resume(t, ref)
+		if b.GetStatus().GetWorkerAssignment().GetWorkerPod() == w.GetWorkerPod() {
+			break
+		}
 	}
-	_, seen1, _ := e.waitState(t, ref, 2*time.Minute, ateapi.ActorState_ACTOR_STATE_SUSPENDED)
-	b := e.resume(t, ref)
 	now := e.info(t, ref).Activation
 	resumedAt := time.Since(start).Round(time.Second)
-	for time.Since(start) < 40*time.Second {
+	t.Logf("RESULT stale delayed call: same pod after %d suspend/resume cycles: %v", tries, b.GetStatus().GetWorkerAssignment().GetWorkerPod() == w.GetWorkerPod())
+	for time.Since(start) < 100*time.Second {
 		time.Sleep(time.Second)
 	}
 	var states []string
@@ -160,7 +175,7 @@ func TestStaleGuardWithADelayedWorkerCall(t *testing.T) {
 	}
 	failed := e.workerLogCount(t, w, uid, "Self-suspend request failed")
 	completed := e.workerLogCount(t, w, uid, "Self-suspend request completed")
-	t.Logf("RESULT stale delayed call: answer=%v err=%v api suspend states=%v resumed after %v old=%q new=%q (pod %s, first %s) states 40-60s after the 202=%v worker log failed=%d completed=%d",
+	t.Logf("RESULT stale delayed call: answer=%v err=%v api suspend states=%v resumed after %v old=%q new=%q (pod %s, first %s) states 100-120s after the 202=%v worker log failed=%d completed=%d",
 		r.Codes, err, seen1, resumedAt, old, now, b.GetStatus().GetWorkerAssignment().GetWorkerPod(), w.GetWorkerPod(), states, failed, completed)
 	raw, lerr := e.clients.K8s.CoreV1().Pods(w.GetWorkerNamespace()).GetLogs(w.GetWorkerPod(), &corev1.PodLogOptions{Container: "worker"}).DoRaw(e.ctx)
 	if lerr == nil {

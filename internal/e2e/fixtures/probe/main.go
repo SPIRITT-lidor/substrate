@@ -785,6 +785,8 @@ func main() {
 	mux.HandleFunc("/selfsuspend", selfSuspend)
 	mux.HandleFunc("/gate", gate)
 	startGated()
+	mux.HandleFunc("/onsigterm", armSIGTERM)
+	watchSIGTERM()
 
 	const addr = ":80"
 	log.Printf("probe listening on %s", addr)
