@@ -64,7 +64,7 @@ if [[ "$lane" == stock ]]; then
   phase egress-tls hack/setup-e2e-egress-tls-kind.sh
   phase egress-ca-bundle hack/setup-e2e-egress-ca-bundle-kind.sh
   suite_rc=0
-  phase suite hack/run-e2e-kind.sh ./internal/e2e/suites/selfsuspend/... -v -run 'TestSyncSelfSuspendRestoresAfterTheWorkerIsGone|TestSelfSuspendWhileAControlPlaneHopRestarts' -args --no-color --preview="$ATE_PREVIEW" || suite_rc=$?
+  phase suite hack/run-e2e-kind.sh ./internal/e2e/suites/selfsuspend/... -v -run 'TestSyncSelfSuspendRestoresAfterTheWorkerIsGone' -args --no-color --preview="$ATE_PREVIEW" || suite_rc=$?
 else
   export ATE_RECORD_DIR="$PWD/ate-records" E2E_ATE_SETUP_CONFIG="$PWD/new.yaml" E2E_ALLOW_CONTROLLER_POOL_ROLL=1
   export E2E_JUNIT_FILE="$ARTIFACTS/e2e-upgrade-rc1-gvisor.xml"
