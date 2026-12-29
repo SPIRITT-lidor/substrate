@@ -46,6 +46,11 @@ const (
 	maxIdleConnsHost = 1
 )
 
+// ActivationHeader names the activation on every probe request, so the actor
+// learns it at each Run and Restore. The actor sends it back when it asks the
+// worker to suspend it, to say which activation it decided under.
+const ActivationHeader = "Activation-Id"
+
 // DialFunc reaches the actor, which lives in its own network namespace and is
 // not addressable from the caller's. Nil dials from the caller's namespace.
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -73,6 +78,12 @@ func newClient(dial DialFunc) *http.Client {
 // or returns the first error. Containers without a probe are skipped (their
 // absence means "no wakeup gate").
 func WaitAll(ctx context.Context, containers []*ateworkerpb.Container, actorIP string, dial DialFunc) error {
+	return WaitAllForActivation(ctx, containers, actorIP, dial, "")
+}
+
+// WaitAllForActivation is WaitAll with activationUID in ActivationHeader on
+// every probe request. Empty sends no header.
+func WaitAllForActivation(ctx context.Context, containers []*ateworkerpb.Container, actorIP string, dial DialFunc, activationUID string) error {
 	g, gctx := errgroup.WithContext(ctx)
 	for _, ac := range containers {
 		if ac.GetWakeupProbe() == nil {
@@ -80,7 +91,7 @@ func WaitAll(ctx context.Context, containers []*ateworkerpb.Container, actorIP s
 		}
 		ac := ac
 		g.Go(func() error {
-			return Wait(gctx, ac.GetName(), ac.GetWakeupProbe(), actorIP, dial)
+			return waitProbe(gctx, ac.GetName(), ac.GetWakeupProbe(), actorIP, dial, activationUID)
 		})
 	}
 	return g.Wait()
@@ -89,6 +100,10 @@ func WaitAll(ctx context.Context, containers []*ateworkerpb.Container, actorIP s
 // Wait polls the configured HTTP endpoint through dial until it returns 200,
 // the context is cancelled, or the overall deadline is exceeded.
 func Wait(ctx context.Context, containerName string, probe *ateworkerpb.WakeupProbe, actorIP string, dial DialFunc) error {
+	return waitProbe(ctx, containerName, probe, actorIP, dial, "")
+}
+
+func waitProbe(ctx context.Context, containerName string, probe *ateworkerpb.WakeupProbe, actorIP string, dial DialFunc, activationUID string) error {
 	url, err := URL(probe, actorIP)
 	if err != nil {
 		return fmt.Errorf("invalid wakeup probe config for %q: %w", containerName, err)
@@ -119,7 +134,7 @@ func Wait(ctx context.Context, containerName string, probe *ateworkerpb.WakeupPr
 		}
 
 		attempts++
-		ok, err := tryOnce(ctx, client, url)
+		ok, err := tryOnce(ctx, client, url, activationUID)
 		if err != nil {
 			lastErr = err
 		}
@@ -151,10 +166,13 @@ func pollTimeout(probe *ateworkerpb.WakeupProbe) (time.Duration, error) {
 	return time.Duration(s) * time.Second, nil
 }
 
-func tryOnce(ctx context.Context, client *http.Client, url string) (bool, error) {
+func tryOnce(ctx context.Context, client *http.Client, url, activationUID string) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return false, err
+	}
+	if activationUID != "" {
+		req.Header.Set(ActivationHeader, activationUID)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

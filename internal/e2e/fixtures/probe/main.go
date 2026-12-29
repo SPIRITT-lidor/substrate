@@ -780,7 +780,9 @@ func main() {
 	mux.HandleFunc("/filesystem", filesystem)
 	mux.HandleFunc("/stdin", stdin)
 	mux.HandleFunc("/exit", exit)
-	mux.HandleFunc("/healthz", healthz)
+	mux.HandleFunc("/healthz", recordActivation(healthz))
+	mux.HandleFunc("/activation", activationInfo)
+	mux.HandleFunc("/selfsuspend", selfSuspend)
 
 	const addr = ":80"
 	log.Printf("probe listening on %s", addr)

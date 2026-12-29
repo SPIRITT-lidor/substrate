@@ -119,6 +119,7 @@ func (s *AteWorkerService) hostActor(ctx context.Context, attribution resources.
 		EgressPort: s.tunnel.EgressPort,
 		DNSPolicy:  s.tunnel.ActorEgressPolicy(attribution),
 		Families:   s.families,
+		Control:    s.selfSuspendHandler(attribution, activationUID),
 	}, s.tunnel.Egress, s.tunnel.DNSRelay)
 	if err != nil {
 		evict()

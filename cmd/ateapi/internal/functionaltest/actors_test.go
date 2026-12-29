@@ -2478,13 +2478,14 @@ func TestSuspendActor_AlreadySuspended(t *testing.T) {
 	}
 }
 
-// Suspends a running actor while the atelet fails the Checkpoint. The request
-// fails with INTERNAL, and the actor becomes CRASHED with no worker
-// assignment, still assigned to its node. It keeps the pending snapshot the
-// suspend started, the next generation with no locality. Its status.crash is
-// set: a message naming the atelet Checkpoint and the atelet's error, and a
-// crash time. It is otherwise unchanged. The worker is left with no
-// allocation.
+// Suspends a running actor while the atelet fails the Checkpoint. ate-api
+// terminates the workload on the assigned worker, so no sandbox is left
+// running on the node. The request fails with INTERNAL, and the actor becomes
+// CRASHED with no worker assignment, still assigned to its node. It keeps the
+// pending snapshot the suspend started, the next generation with no locality.
+// Its status.crash is set: a message naming the atelet Checkpoint and the
+// atelet's error, and a crash time. It is otherwise unchanged. The worker is
+// left with no allocation.
 func TestSuspendActor_CheckpointFails(t *testing.T) {
 	t.Parallel()
 	h := harness.New(t)
@@ -2497,10 +2498,15 @@ func TestSuspendActor_CheckpointFails(t *testing.T) {
 	before := h.GetActor(ref)
 	workerBefore := h.GetWorker(w)
 	node.Atelet.On(harness.AteletCheckpoint).FailNext(harness.ErrSandboxFailed)
+	rec := node.Atelet.RecordCalls()
 
 	_, err := h.Control.SuspendActor(t.Context(), &ateapi.SuspendActorRequest{Actor: ref})
 	if status.Code(err) != codes.Internal {
 		t.Errorf("SuspendActor with a failing Checkpoint = %v, want Internal", err)
+	}
+	assertCalls(t, rec, harness.AteletCheckpoint, harness.AteletTerminate)
+	if diff := cmp.Diff([]harness.Sandbox{}, node.Atelet.Sandboxes(), cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("sandboxes after a failed Checkpoint crashed the actor (-want +got):\n%s", diff)
 	}
 	crashed := h.GetActor(ref)
 	want := mutated(before, func(a *ateapi.Actor) {
@@ -2523,6 +2529,68 @@ func TestSuspendActor_CheckpointFails(t *testing.T) {
 	})
 	if diff := cmp.Diff(wantWorker, h.GetWorker(w), protocmp.Transform(), ignoreVersion, ignoreUpdateTime); diff != "" {
 		t.Errorf("worker after a failed Checkpoint (-want +got):\n%s", diff)
+	}
+}
+
+// Suspends a running actor while the atelet fails the Checkpoint and then the
+// Terminate that follows it. The request fails with INTERNAL, and the actor
+// becomes SUSPENDING, keeping its worker assignment and gaining a pending
+// snapshot; it is not crashed, and its sandbox still runs on the node.
+// Suspending it again while the Checkpoint still fails terminates the workload
+// (the retry's Terminate succeeds), fails with INTERNAL, and the actor becomes
+// CRASHED with no worker assignment and no sandbox left on the node.
+func TestSuspendActor_CheckpointFailsTerminateFails(t *testing.T) {
+	t.Parallel()
+	h := harness.New(t)
+	as := h.CreateAtespace("team-a")
+	pool := h.CreateWorkerPool("pool1", nil)
+	node := h.Node("a")
+	h.AddWorker(pool, node)
+	actor := h.RunningActor(as, h.NewTemplate(as, pool))
+	ref := harness.ActorRef(actor)
+	before := h.GetActor(ref)
+	running := node.Atelet.Sandboxes()
+	if len(running) != 1 {
+		t.Fatalf("sandboxes before suspend = %v, want the actor's one", running)
+	}
+	node.Atelet.On(harness.AteletCheckpoint).FailNext(harness.ErrSandboxFailed)
+	node.Atelet.On(harness.AteletTerminate).FailNext(harness.ErrSandboxFailed)
+	rec := node.Atelet.RecordCalls()
+
+	_, err := h.Control.SuspendActor(t.Context(), &ateapi.SuspendActorRequest{Actor: ref})
+	if status.Code(err) != codes.Internal {
+		t.Errorf("SuspendActor with failing Checkpoint and Terminate = %v, want Internal", err)
+	}
+	assertCalls(t, rec, harness.AteletCheckpoint, harness.AteletTerminate)
+	suspending := h.GetActor(ref)
+	if got := suspending.GetStatus().GetState(); got != ateapi.ActorState_ACTOR_STATE_SUSPENDING {
+		t.Errorf("actor state after a failed Terminate = %v, want SUSPENDING", got)
+	}
+	if suspending.GetStatus().GetCrash() != nil {
+		t.Errorf("actor crashed although its workload was not terminated: %v", suspending.GetStatus().GetCrash())
+	}
+	if diff := cmp.Diff(before.GetStatus().GetWorkerAssignment(), suspending.GetStatus().GetWorkerAssignment(), protocmp.Transform()); diff != "" {
+		t.Errorf("worker assignment after a failed Terminate (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(running, node.Atelet.Sandboxes()); diff != "" {
+		t.Errorf("sandboxes after a failed Terminate (-want +got):\n%s", diff)
+	}
+
+	node.Atelet.On(harness.AteletCheckpoint).FailNext(harness.ErrSandboxFailed)
+	_, err = h.Control.SuspendActor(t.Context(), &ateapi.SuspendActorRequest{Actor: ref})
+	if status.Code(err) != codes.Internal {
+		t.Errorf("SuspendActor retry with a failing Checkpoint = %v, want Internal", err)
+	}
+	assertCalls(t, rec, harness.AteletCheckpoint, harness.AteletTerminate, harness.AteletCheckpoint, harness.AteletTerminate)
+	crashed := h.GetActor(ref)
+	if got := crashed.GetStatus().GetState(); got != ateapi.ActorState_ACTOR_STATE_CRASHED {
+		t.Errorf("actor state after the retry = %v, want CRASHED", got)
+	}
+	if crashed.GetStatus().GetWorkerAssignment() != nil {
+		t.Errorf("crashed actor keeps worker assignment %v", crashed.GetStatus().GetWorkerAssignment())
+	}
+	if diff := cmp.Diff([]harness.Sandbox{}, node.Atelet.Sandboxes(), cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("sandboxes after the retry crashed the actor (-want +got):\n%s", diff)
 	}
 }
 

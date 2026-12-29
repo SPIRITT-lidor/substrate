@@ -353,6 +353,7 @@ func do(ctx context.Context) error {
 	} else {
 		ateworkerService.crashReporter = reporter
 	}
+	ateworkerService.setUpSelfSuspend(ctx, reportConfig)
 	go func() {
 		err := register.Report(ctx, reportConfig, &ateworkerService.epoch, &sandboxRuntimes)
 		if err != nil && ctx.Err() == nil {
@@ -394,6 +395,11 @@ type AteWorkerService struct {
 	// crashReporter reports actors whose sandbox died. Nil if it could not be
 	// set up.
 	crashReporter crashReporter
+	// suspender asks atelet to suspend an actor this worker hosts, and
+	// selfSuspends runs the requests actors make for themselves. Both nil if
+	// the requester could not be set up, which leaves the endpoint closed.
+	suspender    suspendRequester
+	selfSuspends selfSuspendCalls
 	// bootID is the node's boot ID, recorded with each completed checkpoint so
 	// a retry after a reboot does not reuse it.
 	bootID string
@@ -510,6 +516,9 @@ func (s *AteWorkerService) gracefulShutdown(ctx context.Context) {
 	// leaves the containers only the remainder, and the total stays bounded by
 	// workloadGracePeriod however the time falls between them.
 	deadline := time.Now().Add(workloadGracePeriod)
+	// Last, once the containers are gone: a synchronous self-suspend still
+	// waits for its upload.
+	defer s.waitSelfSuspends(ctx, deadline)
 
 	// Let in-flight boots, restores and checkpoints finish before stopping
 	// containers. Canceling a boot or restore would crash an actor that has
@@ -767,6 +776,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	if err := s.tunnel.ActivateEgress(attribution, egress); err != nil {
 		return nil, err
 	}
+	rcmd.ateEndpoint = actornet.ControlEndpoint
 	containersToDelete = append(containersToDelete, ocispec.SandboxID)
 	// Attribute the sandbox's runsc CLI output to the actor.
 	pw, err := s.actorLogger.StartJSONLogPipe(attribution, ocispec.SandboxID)
@@ -790,7 +800,13 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	// capabilities, so ateworker mounts it, and runsc's gofer resolves the
 	// mount in this pod's mount namespace.
 	for _, ac := range req.GetSpec().GetContainers() {
-		pw, err := s.startContainerLogs(hosted, rcmd, ac.GetName())
+		// Preserve the existing policy: only wakeup-gated applications are
+		// required for the activation to keep running.
+		var crash *containerCrashContext
+		if ac.GetWakeupProbe() != nil {
+			crash = &containerCrashContext{runsc: rcmd, containers: req.GetSpec().GetContainers()}
+		}
+		pw, err := s.startContainerLogs(hosted, rcmd, ac.GetName(), crash)
 		if err != nil {
 			return nil, fmt.Errorf("while starting json log pipe for %q: %w", ac.GetName(), err)
 		}
@@ -808,7 +824,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	}
 
 	// Block until every wakeup-probe-enabled container reports 200.
-	if err := wakeupprobe.WaitAll(ctx, req.GetSpec().GetContainers(), actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(req.GetActorUid()))); err != nil {
+	if err := wakeupprobe.WaitAllForActivation(ctx, req.GetSpec().GetContainers(), actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(req.GetActorUid())), req.GetActivationUid()); err != nil {
 		return nil, fmt.Errorf("while waiting for container wakeup probe: %w", err)
 	}
 	if err := s.tunnel.ActivateIngress(attribution, s.sandboxDialer(req.GetActorUid())); err != nil {
@@ -1287,7 +1303,13 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	// every line is tagged with the originating container (ate.actor.container.name).
 	// app_create includes starting that pipe.
 	for _, ac := range containers {
-		pw, err := s.startContainerLogs(hosted, rcmd, ac.GetName())
+		// Preserve the existing policy: only wakeup-gated applications are
+		// required for the activation to keep running.
+		var crash *containerCrashContext
+		if ac.GetWakeupProbe() != nil {
+			crash = &containerCrashContext{runsc: rcmd, containers: containers}
+		}
+		pw, err := s.startContainerLogs(hosted, rcmd, ac.GetName(), crash)
 		timing.appCreate += lap(&tLast)
 		if err != nil {
 			return nil, fmt.Errorf("while starting json log pipe for %q: %w", ac.GetName(), err)
@@ -1321,7 +1343,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	}
 
 	// Block until every wakeup-probe-enabled container reports 200.
-	err = wakeupprobe.WaitAll(ctx, containers, actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(req.GetActorUid())))
+	err = wakeupprobe.WaitAllForActivation(ctx, containers, actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(req.GetActorUid())), req.GetActivationUid())
 	timing.wakeupProbe = lap(&tLast)
 	if err != nil {
 		return nil, fmt.Errorf("while waiting for container wakeup probe: %w", err)

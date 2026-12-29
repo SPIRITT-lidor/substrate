@@ -96,10 +96,21 @@ func NewRequester(cfg Config) (*Requester, error) {
 // Actor names the actor to suspend. The UID pins the request to the
 // incarnation the worker is hosting, so a request cannot outlive its actor and
 // suspend a recreation that took the same name.
+//
+// ActivationUID, if set, pins it further to one activation: the control plane
+// refuses the request with FailedPrecondition once the actor runs another, as
+// after a resume. Empty skips that check.
 type Actor struct {
-	Atespace string
-	Name     string
-	UID      string
+	Atespace      string
+	Name          string
+	UID           string
+	ActivationUID string
+}
+
+// Options is how the suspend persists the actor's snapshot. The zero value
+// leaves the control plane's default.
+type Options struct {
+	Mode ateletpb.DurabilityMode
 }
 
 // RequestSuspend asks that the named actor be suspended, and reports what the
@@ -109,12 +120,14 @@ type Actor struct {
 // The caller may have only one chance to ask -- an actor that pushes an
 // idleness signal does not necessarily push it again -- so a transient failure
 // to reach the control plane must not be the reason a slot goes unreclaimed.
-// The caller's own context bounds the whole thing.
+// The caller's own context bounds the whole thing. Every attempt carries the
+// same actor, activation included, so a retry after a resume is refused rather
+// than suspending the new activation.
 //
 // A refusal is not retried. The control plane declining -- the actor is no
 // longer assigned to this worker, or a resume, suspend, or delete won the race --
 // is an answer, and asking again cannot change it.
-func (r *Requester) RequestSuspend(ctx context.Context, actor Actor) error {
+func (r *Requester) RequestSuspend(ctx context.Context, actor Actor, opts Options) error {
 	// A fresh connection per request picks up rotated worker credentials and
 	// re-verifies atelet. Requests are rare enough that the handshake costs
 	// nothing next to the suspend it asks for. Retries share it: gRPC
@@ -124,16 +137,16 @@ func (r *Requester) RequestSuspend(ctx context.Context, actor Actor) error {
 		return fmt.Errorf("dial atelet: %w", err)
 	}
 	defer conn.Close()
-	return requestWithRetry(ctx, conn, actor, retryBackoff())
+	return requestWithRetry(ctx, conn, actor, opts, retryBackoff())
 }
 
 // requestWithRetry sends the request until it is answered, the budget runs
 // out, or ctx ends. The connection and backoff are parameters so the loop can
 // be exercised without a socket or certificates.
-func requestWithRetry(ctx context.Context, conn grpc.ClientConnInterface, actor Actor, backoff wait.Backoff) error {
+func requestWithRetry(ctx context.Context, conn grpc.ClientConnInterface, actor Actor, opts Options, backoff wait.Backoff) error {
 	var lastErr error
 	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(context.Context) (bool, error) {
-		err := requestOnce(ctx, conn, actor)
+		err := requestOnce(ctx, conn, actor, opts)
 		switch {
 		case err == nil:
 			return true, nil
@@ -185,13 +198,18 @@ func retryable(err error) bool {
 }
 
 // requestOnce is the call itself, over an already-open connection.
-func requestOnce(ctx context.Context, conn grpc.ClientConnInterface, actor Actor) error {
+func requestOnce(ctx context.Context, conn grpc.ClientConnInterface, actor Actor, opts Options) error {
 	callCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	_, err := ateletpb.NewWorkerSupportClient(conn).RequestActorSuspend(callCtx, &ateletpb.RequestActorSuspendRequest{
+	req := &ateletpb.RequestActorSuspendRequest{
 		ActorAtespace: actor.Atespace,
 		ActorName:     actor.Name,
 		ActorUid:      actor.UID,
-	})
+		ActivationUid: actor.ActivationUID,
+	}
+	if opts.Mode != ateletpb.DurabilityMode_DURABILITY_MODE_UNSPECIFIED {
+		req.Options = &ateletpb.SuspendOptions{Mode: opts.Mode}
+	}
+	_, err := ateletpb.NewWorkerSupportClient(conn).RequestActorSuspend(callCtx, req)
 	return err
 }

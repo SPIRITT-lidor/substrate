@@ -47,6 +47,18 @@ func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapi.RequestAct
 	if err != nil {
 		return nil, err
 	}
+	// Either UID may be empty. Compare them only when both are set. The
+	// check uses the same read as the uid and version preconditions below, so
+	// a resume after this read makes the workflow refuse with ABORTED, and the
+	// worker's retry then lands here against the new activation.
+	if want, got := req.GetActivationUid(), actor.GetStatus().GetWorkerAssignment().GetActorActivationUid(); want != "" && got != "" && want != got {
+		slog.WarnContext(ctx, "Refusing a suspend request from a stale actor activation",
+			slog.String("worker", workerName),
+			slog.String("actor", actorRef.String()),
+			slog.String("requested_activation_uid", want),
+			slog.String("actual_activation_uid", got))
+		return nil, apierror.FailedPrecondition("Actor %s is running a different activation", actorRef)
+	}
 
 	// From here it is an ordinary suspend. Running the same workflow Control
 	// runs is the point: its preconditions already refuse an Actor that is not
@@ -58,7 +70,10 @@ func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapi.RequestAct
 	// since, such as a resume onto another Worker or a delete and recreate.
 	resp, err := s.control.SuspendActor(ctx, &ateapi.SuspendActorRequest{
 		Actor: req.GetActor(),
+		// Only the mode comes from the Worker. The preconditions are this
+		// server's own read, whatever the request carries.
 		Options: &ateapi.SuspendOptions{
+			Mode:    req.GetOptions().GetMode(),
 			Uid:     actor.GetMetadata().GetUid(),
 			Version: actor.GetMetadata().GetVersion(),
 		},
@@ -79,6 +94,8 @@ func (s *Server) RequestActorSuspend(ctx context.Context, req *ateapi.RequestAct
 		slog.String("worker", workerName),
 		slog.String("actor", actorRef.String()),
 		slog.String("actor_uid", req.GetActorUid()),
+		slog.String("activation_uid", req.GetActivationUid()),
+		slog.String("mode", req.GetOptions().GetMode().String()),
 		slog.String("node", caller.NodeName))
 	return &ateapi.RequestActorSuspendResponse{Actor: resp.GetActor()}, nil
 }

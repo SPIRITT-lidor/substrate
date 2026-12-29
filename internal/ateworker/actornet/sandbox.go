@@ -23,6 +23,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"sync"
 
@@ -75,6 +76,10 @@ type SandboxNetworkConfig struct {
 	// DNSPolicy supplies the egress policy the actor's DNS queries are checked
 	// against. Nil refuses every query.
 	DNSPolicy dns.PolicySource
+
+	// Control, if set, serves the actor's own requests to the worker on
+	// ControlPort of its gateway. Nil leaves the port closed.
+	Control http.Handler
 }
 
 // SetupSandboxNetwork creates isolated networking with fixed sandbox addresses.
@@ -493,6 +498,18 @@ func ServeSandbox(ctx context.Context, cfg SandboxNetworkConfig, egress egressSe
 			return nil, err
 		}
 		session.dns = dnsServer
+	}
+	if cfg.Control != nil {
+		closer, serveControlFn, err := serveControl(ctx, network.GatewayNetNS, cfg.Control)
+		if err != nil {
+			return nil, err
+		}
+		session.sockets = append(session.sockets, closer)
+		session.serving.Add(1)
+		go func() {
+			defer session.serving.Done()
+			serveControlFn()
+		}()
 	}
 	// Egress last: its binding is released by the serve goroutine, so nothing
 	// may fail between binding and starting it.

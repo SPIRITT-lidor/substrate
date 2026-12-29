@@ -44,6 +44,10 @@ type runsc struct {
 	durableVolumes []string
 	// containers are the workload's containers, from the request.
 	containers []*ateworkerpb.Container
+	// ateEndpoint, if set, is given to each application container as
+	// ATE_ENDPOINT. Only a cold start sets it: a restored actor keeps the
+	// environment of the activation that was checkpointed.
+	ateEndpoint string
 	// flags holds the configured flags; must not be nil.
 	flags *flagStore
 	// enableCoreTags enables Linux core scheduling tags (--enable-core-tags).
@@ -124,6 +128,9 @@ func (r *runsc) writeSpec(containerName string) error {
 			return fmt.Errorf("container %q is not in the workload spec", containerName)
 		}
 		spec = ocispec.Build(ocispec.Options{ActorUID: r.actorUID, ActorDirs: r.actorDirs, Container: r.containers[i]})
+		if r.ateEndpoint != "" {
+			setEnvDefault(spec, "ATE_ENDPOINT", r.ateEndpoint)
+		}
 	}
 	ocispec.ShapeGVisor(spec, ocispec.GVisorOptions{
 		ActorUID:       r.actorUID,
@@ -353,4 +360,18 @@ func (r *runsc) cmdWaitRestore(ctx context.Context, containerName string) error 
 // `--fs-restore-image-path` completes for the given container.
 func (r *runsc) cmdWaitFSRestore(ctx context.Context, containerName string) error {
 	return r.runWait(ctx, containerName, "-fsrestore")
+}
+
+// setEnvDefault adds name=value to the spec's process environment unless the
+// container already sets name.
+func setEnvDefault(spec *specs.Spec, name, value string) {
+	if spec.Process == nil {
+		return
+	}
+	for _, kv := range spec.Process.Env {
+		if strings.HasPrefix(kv, name+"=") {
+			return
+		}
+	}
+	spec.Process.Env = append(spec.Process.Env, name+"="+value)
 }

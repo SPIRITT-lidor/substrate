@@ -72,24 +72,34 @@ func (s *AteWorkerService) watchSandbox(ctx context.Context, hosted *hostedActor
 		ours := s.lookupActor(attribution.UID) == hosted && !hosted.stopping.Load()
 		if ours {
 			slog.WarnContext(ctx, "Sandbox died", slog.String("actorUID", attribution.UID), slog.Int("pid", pid))
-			terminate := s.terminateWorkload
-			if s.terminateDead != nil {
-				terminate = s.terminateDead
-			}
-			if err := s.endActivation(ctx, hosted, s.readDeadFinal, func() error {
-				return terminate(ctx, attribution.Ref, attribution.UID, runscPath, actorDirs, containers, false)
-			}); err != nil {
-				slog.WarnContext(ctx, "Failed to tear down the dead sandbox", slog.String("actorUID", attribution.UID), slog.Any("err", err))
-			}
-		}
-		s.locks.Unlock(attribution.UID)
-		if !ours || s.crashReporter == nil {
-			return
-		}
-		reportCtx, cancel := context.WithTimeout(ctx, crashReportTimeout)
-		defer cancel()
-		if err := s.crashReporter.ReportCrashed(reportCtx, attribution, message); err != nil {
-			slog.ErrorContext(ctx, "Failed to report the actor crashed", slog.String("actorUID", attribution.UID), slog.Any("err", err))
+			s.finishCrash(ctx, hosted, runscPath, actorDirs, containers, s.readDeadFinal, message)
+		} else {
+			s.locks.Unlock(attribution.UID)
 		}
 	}()
+}
+
+// finishCrash tears down the current activation under its lock, then releases
+// the lock before reporting. A pending suspend holds the control-plane lease
+// while it waits for the worker lock. read selects live or dead final usage.
+func (s *AteWorkerService) finishCrash(ctx context.Context, hosted *hostedActor, runscPath string, actorDirs *ateworkerpb.ActorDirs, containers []*ateworkerpb.Container, read func(context.Context, *hostedActor), message string) {
+	attribution := hosted.attribution
+	terminate := s.terminateWorkload
+	if s.terminateDead != nil {
+		terminate = s.terminateDead
+	}
+	if err := s.endActivation(ctx, hosted, read, func() error {
+		return terminate(ctx, attribution.Ref, attribution.UID, runscPath, actorDirs, containers, false)
+	}); err != nil {
+		slog.WarnContext(ctx, "Failed to tear down the crashed actor", slog.String("actorUID", attribution.UID), slog.Any("err", err))
+	}
+	s.locks.Unlock(attribution.UID)
+	if s.crashReporter == nil {
+		return
+	}
+	reportCtx, cancel := context.WithTimeout(ctx, crashReportTimeout)
+	defer cancel()
+	if err := s.crashReporter.ReportCrashed(reportCtx, attribution, message); err != nil {
+		slog.ErrorContext(ctx, "Failed to report the actor crashed", slog.String("actorUID", attribution.UID), slog.Any("err", err))
+	}
 }

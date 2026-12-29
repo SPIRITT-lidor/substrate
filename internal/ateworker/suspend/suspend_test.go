@@ -103,7 +103,7 @@ func TestRequestSuspendNamesTheActor(t *testing.T) {
 	conn := dialCapturingAtelet(t, atelet)
 
 	actor := Actor{Atespace: "team-a", Name: "actor-1", UID: "actor-uid-1"}
-	if err := requestWithRetry(context.Background(), conn, actor, testBackoff()); err != nil {
+	if err := requestWithRetry(context.Background(), conn, actor, Options{}, testBackoff()); err != nil {
 		t.Fatalf("requestWithRetry() failed: %v", err)
 	}
 
@@ -129,7 +129,7 @@ func TestRequestSuspendRidesOutATransientFailure(t *testing.T) {
 	}}
 	conn := dialCapturingAtelet(t, atelet)
 
-	if err := requestWithRetry(context.Background(), conn, Actor{Atespace: "team-a", Name: "actor-1", UID: "actor-uid-1"}, testBackoff()); err != nil {
+	if err := requestWithRetry(context.Background(), conn, Actor{Atespace: "team-a", Name: "actor-1", UID: "actor-uid-1"}, Options{}, testBackoff()); err != nil {
 		t.Fatalf("requestWithRetry() failed: %v", err)
 	}
 	if got := len(atelet.requests()); got != 3 {
@@ -154,7 +154,7 @@ func TestRequestSuspendDoesNotRetryADecision(t *testing.T) {
 			atelet := &capturingAtelet{errs: slices.Repeat([]error{tc.err}, retrySteps+1)}
 			conn := dialCapturingAtelet(t, atelet)
 
-			err := requestWithRetry(context.Background(), conn, Actor{Atespace: "team-a", Name: "actor-1", UID: "actor-uid-1"}, testBackoff())
+			err := requestWithRetry(context.Background(), conn, Actor{Atespace: "team-a", Name: "actor-1", UID: "actor-uid-1"}, Options{}, testBackoff())
 			if got, want := status.Code(err), status.Code(tc.err); got != want {
 				t.Errorf("code = %v (err %v), want %v", got, err, want)
 			}
@@ -173,7 +173,7 @@ func TestRequestSuspendGivesUpAndSaysWhy(t *testing.T) {
 	atelet := &capturingAtelet{errs: slices.Repeat([]error{unavailable}, retrySteps+1)}
 	conn := dialCapturingAtelet(t, atelet)
 
-	err := requestWithRetry(context.Background(), conn, Actor{Atespace: "team-a", Name: "actor-1", UID: "actor-uid-1"}, testBackoff())
+	err := requestWithRetry(context.Background(), conn, Actor{Atespace: "team-a", Name: "actor-1", UID: "actor-uid-1"}, Options{}, testBackoff())
 	if err == nil {
 		t.Fatal("requestWithRetry() succeeded against an atelet that refused every attempt")
 	}
@@ -193,7 +193,7 @@ func TestRequestSuspendStopsWhenTheContextEnds(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := requestWithRetry(ctx, conn, Actor{Atespace: "team-a", Name: "actor-1", UID: "actor-uid-1"}, testBackoff()); err == nil {
+	if err := requestWithRetry(ctx, conn, Actor{Atespace: "team-a", Name: "actor-1", UID: "actor-uid-1"}, Options{}, testBackoff()); err == nil {
 		t.Fatal("requestWithRetry() with a dead context succeeded")
 	}
 }
@@ -237,5 +237,33 @@ func TestNewRequesterFailsOnBadCredentials(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("NewRequester() with unreadable credentials succeeded, want an error the caller can exit on")
+	}
+}
+
+// The activation and mode travel with the request. A retry carries the same
+// activation it started with, so after a resume the control plane refuses it
+// with FailedPrecondition, and that refusal is not retried.
+func TestRequestSuspendCarriesActivationAndModeOnEveryAttempt(t *testing.T) {
+	atelet := &capturingAtelet{errs: []error{
+		status.Error(codes.Aborted, "concurrent update conflict, please retry"),
+		status.Error(codes.FailedPrecondition, "Actor team-a/actor-1 is running a different activation"),
+	}}
+	conn := dialCapturingAtelet(t, atelet)
+
+	actor := Actor{Atespace: "team-a", Name: "actor-1", UID: "actor-uid-1", ActivationUID: "activation-1"}
+	err := requestWithRetry(context.Background(), conn, actor, Options{Mode: ateletpb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS}, testBackoff())
+	if got := status.Code(err); got != codes.FailedPrecondition {
+		t.Fatalf("requestWithRetry() = %v, want FailedPrecondition", err)
+	}
+	one := &ateletpb.RequestActorSuspendRequest{
+		ActorAtespace: "team-a",
+		ActorName:     "actor-1",
+		ActorUid:      "actor-uid-1",
+		ActivationUid: "activation-1",
+		Options:       &ateletpb.SuspendOptions{Mode: ateletpb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS},
+	}
+	want := []*ateletpb.RequestActorSuspendRequest{one, one}
+	if diff := cmp.Diff(want, atelet.requests(), protocmp.Transform()); diff != "" {
+		t.Errorf("requests mismatch (-want +got):\n%s", diff)
 	}
 }

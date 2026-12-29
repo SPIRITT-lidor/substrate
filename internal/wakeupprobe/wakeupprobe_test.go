@@ -270,3 +270,35 @@ func pickFreePort(t *testing.T) int {
 	l.Close()
 	return port
 }
+
+// Every probe request names the activation, so an actor learns it at each Run
+// and Restore. Without one, no header is sent.
+func TestWaitAllForActivation_NamesTheActivation(t *testing.T) {
+	for name, activation := range map[string]string{"with activation": "activation-1", "without": ""} {
+		t.Run(name, func(t *testing.T) {
+			var got []string
+			var present []bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, ok := r.Header[http.CanonicalHeaderKey(ActivationHeader)]
+				present = append(present, ok)
+				got = append(got, r.Header.Get(ActivationHeader))
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			ip, port := splitHostPort(t, srv.URL)
+			containers := []*ateworkerpb.Container{{
+				Name:        "main",
+				WakeupProbe: &ateworkerpb.WakeupProbe{HttpGet: &ateworkerpb.HttpGetAction{Path: "/readyz", Port: int32(port)}, TimeoutSeconds: 1},
+			}}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := WaitAllForActivation(ctx, containers, ip, nil, activation); err != nil {
+				t.Fatalf("WaitAllForActivation: %v", err)
+			}
+			if len(got) != 1 || got[0] != activation || present[0] != (activation != "") {
+				t.Errorf("probe header = %q (present %v), want %q", got, present, activation)
+			}
+		})
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/atelet/internal/apivalidation"
@@ -297,14 +298,26 @@ func (s *workerSupportServer) RequestActorSuspend(ctx context.Context, req *atel
 	if errs := apivalidation.ValidateRequestActorSuspendRequest(ctx, req); len(errs) > 0 {
 		return nil, resources.ToGRPCStatusError(errs)
 	}
-	if _, err := s.workers.RequestActorSuspend(ctx, &ateapi.RequestActorSuspendRequest{
+	// Detach from the caller: a worker that exits while it waits for a
+	// synchronous suspend would otherwise cancel the workflow after it marked
+	// the actor SUSPENDING. Keep the later of the caller's deadline and
+	// suspendForwardTimeout, as Checkpoint does.
+	deadline := time.Now().Add(suspendForwardTimeout)
+	if d, ok := ctx.Deadline(); ok && d.After(deadline) {
+		deadline = d
+	}
+	callCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	if _, err := s.workers.RequestActorSuspend(callCtx, &ateapi.RequestActorSuspendRequest{
 		// Workers are global-scoped and named by their pod UID.
 		Worker: &ateapi.ObjectRef{Name: workerIdentity.PodUID},
 		Actor: &ateapi.ObjectRef{
 			Atespace: req.GetActorAtespace(),
 			Name:     req.GetActorName(),
 		},
-		ActorUid: req.GetActorUid(),
+		ActorUid:      req.GetActorUid(),
+		Options:       toControlSuspendOptions(req.GetOptions()),
+		ActivationUid: req.GetActivationUid(),
 	}); err != nil {
 		return nil, err
 	}
@@ -312,8 +325,30 @@ func (s *workerSupportServer) RequestActorSuspend(ctx context.Context, req *atel
 		slog.String("pod_uid", workerIdentity.PodUID),
 		slog.String("actor_atespace", req.GetActorAtespace()),
 		slog.String("actor_name", req.GetActorName()),
-		slog.String("actor_uid", req.GetActorUid()))
+		slog.String("actor_uid", req.GetActorUid()),
+		slog.String("activation_uid", req.GetActivationUid()),
+		slog.String("mode", req.GetOptions().GetMode().String()))
 	return &ateletpb.RequestActorSuspendResponse{}, nil
+}
+
+// suspendForwardTimeout bounds a forwarded suspend request once it no longer
+// follows its caller. It matches the worker's own bound on one attempt.
+const suspendForwardTimeout = 5 * time.Minute
+
+// toControlSuspendOptions converts a worker's suspend options for the control
+// plane. Nil stays nil, so a request without options does not carry the field.
+func toControlSuspendOptions(in *ateletpb.SuspendOptions) *ateapi.SuspendOptions {
+	if in == nil {
+		return nil
+	}
+	out := &ateapi.SuspendOptions{}
+	switch in.GetMode() {
+	case ateletpb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS:
+		out.Mode = ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS
+	case ateletpb.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS:
+		out.Mode = ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS
+	}
+	return out
 }
 
 // GetActorEgressPolicy reads the egress policy of an actor.

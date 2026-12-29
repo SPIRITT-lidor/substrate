@@ -3780,11 +3780,7 @@ message MintWorkerActorJwtResponse {
 }
 
 // RequestActorSuspendRequest asks to suspend an Actor the calling Worker hosts.
-// The suspend uses SuspendActor's default mode.
-//
-// (-- TODO: add a durability mode, carried through atelet's
-// RequestActorSuspendRequest, so the Worker can choose how the snapshot is
-// made durable. --)
+// Without options the suspend uses SuspendActor's default mode.
 message RequestActorSuspendRequest {
   // The Worker making the request. atespace is always empty; Workers are
   // global-scoped. atelet fills this in from its caller's certificate, so it
@@ -3808,6 +3804,22 @@ message RequestActorSuspendRequest {
   // +k8s:required
   // +k8s:format=k8s-uuid
   string actor_uid = 3;
+
+  // options controls how the suspend persists the Actor's snapshot, as for
+  // Control.SuspendActor. Only mode is used: the uid and version
+  // preconditions are the API server's own.
+  //
+  // +k8s:optional
+  SuspendOptions options = 4;
+
+  // activation_uid identifies the activation the Worker believes it is
+  // hosting. If it and the Actor's status.worker_assignment.actor_activation_uid
+  // are both set and differ when the request arrives, the request gets
+  // FailedPrecondition.
+  //
+  // +k8s:optional
+  // +k8s:format=k8s-uuid
+  string activation_uid = 5;
 }
 
 message RequestActorSuspendResponse {

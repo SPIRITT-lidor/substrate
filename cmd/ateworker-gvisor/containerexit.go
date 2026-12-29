@@ -18,12 +18,14 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"time"
 
 	"go.ate.dev/substrate/internal/actorlog"
 	"go.ate.dev/substrate/internal/ateattr"
+	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 )
 
 // containerExitTimeout bounds the runsc commands that read one container exit.
@@ -46,11 +48,18 @@ type exitReader interface {
 	cmdExitCode(ctx context.Context, containerName string) (int32, error)
 }
 
+// containerCrashContext carries only the cleanup context for a wakeup-gated
+// application. Other containers keep upstream's log-only exit handling.
+type containerCrashContext struct {
+	runsc      *runsc
+	containers []*ateworkerpb.Container
+}
+
 // startContainerLogs forwards an application container's output as
 // StartJSONLogPipe does, and checks for the container's exit when the output
 // ends. A blocked `runsc wait` for each container would cost one runsc process
 // each, so the end of the output is the signal.
-func (s *AteWorkerService) startContainerLogs(hosted *hostedActor, rcmd exitReader, containerName string) (*os.File, error) {
+func (s *AteWorkerService) startContainerLogs(hosted *hostedActor, rcmd exitReader, containerName string, crash *containerCrashContext) (*os.File, error) {
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -58,7 +67,7 @@ func (s *AteWorkerService) startContainerLogs(hosted *hostedActor, rcmd exitRead
 	go func() {
 		s.actorLogger.WrapContainerLogs(pr, hosted.attribution, containerName, "")
 		pr.Close()
-		s.containerOutputEnded(hosted, rcmd, containerName)
+		s.containerOutputEnded(hosted, rcmd, containerName, crash)
 	}()
 	return pw, nil
 }
@@ -67,7 +76,7 @@ func (s *AteWorkerService) startContainerLogs(hosted *hostedActor, rcmd exitRead
 // nothing was stopping the actor. The end of the output means only that each
 // copy of the pipe's write end is closed: a container that closes its own
 // stdout and stderr still runs, and `runsc state` tells the two apart.
-func (s *AteWorkerService) containerOutputEnded(hosted *hostedActor, rcmd exitReader, containerName string) {
+func (s *AteWorkerService) containerOutputEnded(hosted *hostedActor, rcmd exitReader, containerName string, crash *containerCrashContext) {
 	if s.shuttingDown.Load() {
 		return
 	}
@@ -81,14 +90,24 @@ func (s *AteWorkerService) containerOutputEnded(hosted *hostedActor, rcmd exitRe
 	// Taken before the actor's lock, so a burst of exits delays the exit
 	// records and not a suspend or a terminate.
 	s.exitChecks <- struct{}{}
-	defer func() { <-s.exitChecks }()
+	checking := true
+	defer func() {
+		if checking {
+			<-s.exitChecks
+		}
+	}()
 	ctx := context.Background()
 	// The lock keeps `runsc delete` away until the exit code is read. It also
 	// makes an exit during a boot or a checkpoint wait for the result.
 	if !s.locks.Lock(ctx, attribution.UID) {
 		return
 	}
-	defer s.locks.Unlock(attribution.UID)
+	locked := true
+	defer func() {
+		if locked {
+			s.locks.Unlock(attribution.UID)
+		}
+	}()
 	if s.lookupActor(attribution.UID) != hosted || hosted.stopping.Load() || s.shuttingDown.Load() {
 		return
 	}
@@ -123,4 +142,17 @@ func (s *AteWorkerService) containerOutputEnded(hosted *hostedActor, rcmd exitRe
 		exit.ExitCode = &code
 	}
 	s.actorLogger.EmitContainerExit(attribution, exit)
+	if crash == nil || exit.ExitCode == nil || s.shuttingDown.Load() {
+		return
+	}
+	// A sandbox can die during the runsc reads. Leave its crash to the watcher.
+	if hosted.sandbox != nil && hosted.sandbox.hasExited() {
+		return
+	}
+	message := fmt.Sprintf("gVisor application container %q exited (status %d)", containerName, *exit.ExitCode)
+	// The slot bounds runsc exit reads, not teardown or control-plane retries.
+	<-s.exitChecks
+	checking = false
+	locked = false // finishCrash releases the actor lock before reporting.
+	s.finishCrash(context.Background(), hosted, crash.runsc.path, crash.runsc.actorDirs, crash.containers, s.readFinal, message)
 }

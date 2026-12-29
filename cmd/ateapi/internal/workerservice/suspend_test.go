@@ -261,3 +261,163 @@ func TestRequestActorSuspend_PassesThroughTheWorkflowsRefusal(t *testing.T) {
 		})
 	}
 }
+
+// seedActivation gives the hosted actor's assignment an activation, as the
+// resume workflow leaves it when the actor becomes RUNNING.
+func seedActivation(t *testing.T, st store.Interface, actor *ateapi.Actor, activationUID string) *ateapi.Actor {
+	t.Helper()
+	updated, err := st.UpdateActor(context.Background(), resources.ActorRefFromActor(actor), store.PreconditionFrom(actor), func(a *ateapi.Actor) error {
+		a.Status.WorkerAssignment.ActorActivationUid = activationUID
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateActor() failed: %v", err)
+	}
+	return updated
+}
+
+const (
+	activationA = "0d3c8f4e-7b21-4a5e-9c36-1f2e3d4c5b6a"
+	activationB = "9e8d7c6b-5a49-4382-a716-0f1e2d3c4b5a"
+)
+
+// The worker's mode reaches the workflow; its uid and version do not. The
+// preconditions stay the ones this server read.
+func TestRequestActorSuspend_ModeReachesTheWorkflowAndPreconditionsStayOurs(t *testing.T) {
+	for _, mode := range []ateapi.DurabilityMode{
+		ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS,
+		ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS,
+	} {
+		t.Run(mode.String(), func(t *testing.T) {
+			st, cleanup := storetest.SetupTestStore(t)
+			defer cleanup()
+			seedReportedWorker(t, st, testNode, &ateapi.WorkerResources{Actors: 1})
+			actor := seedHostedActor(t, st, testWorkerName)
+			control := &fakeControl{resp: &ateapi.SuspendActorResponse{Actor: actor}}
+			s := New(st, control, testAteletSPIFFEID, nil, "", nil, preview.NewForTest(t))
+
+			req := suspendRequest(actor.GetMetadata().GetUid())
+			req.Options = &ateapi.SuspendOptions{
+				Mode:    mode,
+				Uid:     activationB, // any other well-formed uid
+				Version: actor.GetMetadata().GetVersion() + 7,
+			}
+			if _, err := s.RequestActorSuspend(ateletauthtest.ContextWith(ateletauthtest.CertOn(t, testNode)), req); err != nil {
+				t.Fatalf("RequestActorSuspend() failed: %v", err)
+			}
+			want := []*ateapi.SuspendActorRequest{{
+				Actor: &ateapi.ObjectRef{Atespace: suspendAtespace, Name: suspendActor},
+				Options: &ateapi.SuspendOptions{
+					Mode:    mode,
+					Uid:     actor.GetMetadata().GetUid(),
+					Version: actor.GetMetadata().GetVersion(),
+				},
+			}}
+			if diff := cmp.Diff(want, control.calls, protocmp.Transform()); diff != "" {
+				t.Errorf("suspend calls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// A request names the activation it was decided under. A different current
+// activation refuses it before anything is suspended; an empty one on either
+// side skips the check, so an older worker or an older activation still works.
+func TestRequestActorSuspend_ActivationGuard(t *testing.T) {
+	tests := []struct {
+		name      string
+		stored    string
+		requested string
+		want      codes.Code
+	}{
+		{name: "same activation", stored: activationA, requested: activationA, want: codes.OK},
+		{name: "different activation", stored: activationA, requested: activationB, want: codes.FailedPrecondition},
+		{name: "request without activation", stored: activationA, requested: "", want: codes.OK},
+		{name: "actor without activation", stored: "", requested: activationA, want: codes.OK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, cleanup := storetest.SetupTestStore(t)
+			defer cleanup()
+			seedReportedWorker(t, st, testNode, &ateapi.WorkerResources{Actors: 1})
+			actor := seedHostedActor(t, st, testWorkerName)
+			if tc.stored != "" {
+				actor = seedActivation(t, st, actor, tc.stored)
+			}
+			control := &fakeControl{resp: &ateapi.SuspendActorResponse{Actor: actor}}
+			s := New(st, control, testAteletSPIFFEID, nil, "", nil, preview.NewForTest(t))
+
+			req := suspendRequest(actor.GetMetadata().GetUid())
+			req.ActivationUid = tc.requested
+			_, err := s.RequestActorSuspend(ateletauthtest.ContextWith(ateletauthtest.CertOn(t, testNode)), req)
+			if got := apierror.Code(err); got != tc.want {
+				t.Fatalf("code = %v (err %v), want %v", got, err, tc.want)
+			}
+			if wantCalls := map[bool]int{true: 1, false: 0}[tc.want == codes.OK]; len(control.calls) != wantCalls {
+				t.Errorf("suspend calls = %d, want %d", len(control.calls), wantCalls)
+			}
+		})
+	}
+}
+
+// A resume that lands between this server's read and the workflow is caught by
+// the workflow's uid and version preconditions, which come from that read: the
+// workflow refuses with ABORTED. The worker retries ABORTED with the same
+// activation, and the retry now meets the new activation: FailedPrecondition,
+// which the worker does not retry, and nothing is suspended.
+func TestRequestActorSuspend_ResumeBetweenReadAndWorkflow(t *testing.T) {
+	ctx := context.Background()
+	st, cleanup := storetest.SetupTestStore(t)
+	defer cleanup()
+	seedReportedWorker(t, st, testNode, &ateapi.WorkerResources{Actors: 1})
+	actor := seedActivation(t, st, seedHostedActor(t, st, testWorkerName), activationA)
+	control := &fakeControl{err: apierror.Aborted("Actor does not have version")}
+	control.onSuspend = func() {
+		// The resume: same worker, a new activation, a new version.
+		if _, err := st.UpdateActor(ctx, resources.ActorRefFromActor(actor), store.PreconditionFrom(actor), func(a *ateapi.Actor) error {
+			a.Status.WorkerAssignment.ActorActivationUid = activationB
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateActor() failed: %v", err)
+		}
+		control.onSuspend = nil
+	}
+	s := New(st, control, testAteletSPIFFEID, nil, "", nil, preview.NewForTest(t))
+	authed := ateletauthtest.ContextWith(ateletauthtest.CertOn(t, testNode))
+	req := suspendRequest(actor.GetMetadata().GetUid())
+	req.ActivationUid = activationA
+
+	_, err := s.RequestActorSuspend(authed, req)
+	if got := apierror.Code(err); got != codes.Aborted {
+		t.Fatalf("first attempt: code = %v (err %v), want Aborted", got, err)
+	}
+	if got, want := control.calls[0].GetOptions().GetVersion(), actor.GetMetadata().GetVersion(); got != want {
+		t.Errorf("workflow precondition version = %d, want the read's %d", got, want)
+	}
+	_, err = s.RequestActorSuspend(authed, req)
+	if got := apierror.Code(err); got != codes.FailedPrecondition {
+		t.Fatalf("retry: code = %v (err %v), want FailedPrecondition", got, err)
+	}
+	if len(control.calls) != 1 {
+		t.Errorf("suspend calls = %d, want only the first attempt's", len(control.calls))
+	}
+}
+
+// Mode is bounded like Control.SuspendActor's.
+func TestRequestActorSuspend_ModeOutOfRange(t *testing.T) {
+	st, cleanup := storetest.SetupTestStore(t)
+	defer cleanup()
+	seedReportedWorker(t, st, testNode, &ateapi.WorkerResources{Actors: 1})
+	actor := seedHostedActor(t, st, testWorkerName)
+	control := &fakeControl{}
+	s := New(st, control, testAteletSPIFFEID, nil, "", nil, preview.NewForTest(t))
+	req := suspendRequest(actor.GetMetadata().GetUid())
+	req.Options = &ateapi.SuspendOptions{Mode: ateapi.DurabilityMode(3)}
+	_, err := s.RequestActorSuspend(ateletauthtest.ContextWith(ateletauthtest.CertOn(t, testNode)), req)
+	if got := apierror.Code(err); got != codes.InvalidArgument {
+		t.Fatalf("code = %v (err %v), want InvalidArgument", got, err)
+	}
+	if len(control.calls) != 0 {
+		t.Errorf("an invalid request reached the suspend: %v", control.calls)
+	}
+}

@@ -181,6 +181,67 @@ func TestSuspendActor_CheckpointError(t *testing.T) {
 	}
 }
 
+// TestSuspendActor_CheckpointCrashTerminatesWorkload checks that a Checkpoint
+// failure that crashes the actor first terminates its workload on the assigned
+// worker, and that a failed Terminate leaves the actor and its assignment for
+// the retry instead of crashing it.
+func TestSuspendActor_CheckpointCrashTerminatesWorkload(t *testing.T) {
+	tests := []struct {
+		name         string
+		terminateErr error
+		wantState    ateapi.ActorState
+	}{
+		{"terminate succeeds", nil, ateapi.ActorState_ACTOR_STATE_CRASHED},
+		{"terminate fails", apierror.Internal("terminate failed"), ateapi.ActorState_ACTOR_STATE_SUSPENDING},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			persistence := newTestPersistence(t)
+			seedSuspendTemplate(t, ctx, persistence, &ateapi.SnapshotConfig{PreferredFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY})
+			w, atelet := newWireCaptureWorkflow(t, persistence)
+			actorRef := resources.ActorRef{Atespace: "team-a", Name: "actor-1"}
+			actor := storetest.MustCreateActor(t, ctx, persistence, &ateapi.Actor{
+				Metadata:      &ateapi.ResourceMetadata{Atespace: actorRef.Atespace, Name: actorRef.Name},
+				ActorTemplate: suspendTestTemplateRef(),
+				Status: &ateapi.ActorStatus{
+					State:            ateapi.ActorState_ACTOR_STATE_RUNNING,
+					AssignedNode:     wireTestAssignment().GetNodeName(),
+					WorkerAssignment: wireTestAssignment(),
+				},
+			})
+			seedWireWorker(t, ctx, persistence, assignmentOf(actor))
+			var order []string
+			atelet.onCheckpoint = func(context.Context) error {
+				order = append(order, "Checkpoint")
+				return apierror.FailedPrecondition("checkpoint rejected")
+			}
+			atelet.onTerminate = func() { order = append(order, "Terminate") }
+			atelet.terminateErr = tt.terminateErr
+
+			if _, err := w.SuspendActor(ctx, actorRef, store.Precondition{}, suspendSync); err == nil {
+				t.Fatalf("SuspendActor with a failing Checkpoint succeeded")
+			}
+			if diff := cmp.Diff([]string{"Checkpoint", "Terminate"}, order); diff != "" {
+				t.Errorf("atelet calls (-want +got):\n%s", diff)
+			}
+			st := mustReadActor(t, ctx, persistence, actorRef).GetStatus()
+			if st.GetState() != tt.wantState {
+				t.Fatalf("actor state = %v, want %v", st.GetState(), tt.wantState)
+			}
+			if tt.wantState == ateapi.ActorState_ACTOR_STATE_CRASHED {
+				if st.GetWorkerAssignment() != nil {
+					t.Errorf("crashed actor keeps worker assignment %v", st.GetWorkerAssignment())
+				}
+				return
+			}
+			if st.GetCrash() != nil || !proto.Equal(st.GetWorkerAssignment(), actor.GetStatus().GetWorkerAssignment()) {
+				t.Errorf("failed Terminate crashed the actor or changed its assignment: %v", st)
+			}
+		})
+	}
+}
+
 func TestSuspendActor_MarkedSuspending_SnapshotURI(t *testing.T) {
 	ctx := context.Background()
 	persistence := newTestPersistence(t)

@@ -275,6 +275,16 @@ func (w *ActorWorkflow) ensureAteletSuspended(ctx context.Context, actorRef reso
 		if ctx.Err() == nil && status.Code(err) == codes.Aborted {
 			return wireFidelity, nil, apierror.Aborted("while calling atelet Checkpoint: %w", err)
 		}
+		// Crashing clears the worker assignment, the only record of where the
+		// workload runs, and nothing terminates a crashed actor's sandbox
+		// until a revert or delete. Terminate it first, so a failed Checkpoint
+		// cannot leave it running with its volumes mounted. A failed
+		// Terminate keeps the actor and its assignment for the retry.
+		if ateletErrorCrashesActor(ctx, false, err) {
+			if terr := w.ensureAteletTerminated(ctx, actorRef, actor, actorTemplate, ateattr.OperationSuspend); terr != nil {
+				return wireFidelity, nil, fmt.Errorf("while terminating the workload after atelet Checkpoint failed (%v): %w", err, terr)
+			}
+		}
 		return wireFidelity, nil, handleAteletError(ctx, w.store, actorRef, ateattr.OperationSuspend, "Checkpoint", false, err)
 	}
 	return wireFidelity, resp.GetState(), nil
