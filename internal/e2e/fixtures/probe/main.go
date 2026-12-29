@@ -783,6 +783,8 @@ func main() {
 	mux.HandleFunc("/healthz", recordActivation(healthz))
 	mux.HandleFunc("/activation", activationInfo)
 	mux.HandleFunc("/selfsuspend", selfSuspend)
+	mux.HandleFunc("/gate", gate)
+	startGated()
 
 	const addr = ":80"
 	log.Printf("probe listening on %s", addr)
