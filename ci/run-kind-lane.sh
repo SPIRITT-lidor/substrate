@@ -123,6 +123,7 @@ if [[ "$lane" == stock ]]; then
     flag-golden-async) run='^TestUnreadGoldenAsync$'; export E2E_REPEAT=5 ;;
     skew-*) run='^TestSkew$' ;;
     relisten) run='^TestUnreadRelisten$' ;;
+    keepaccept) run='^TestUnreadRelisten$/^keepaccept$' ;;
     *) run='TestSelfSuspendAndEviction|TestStaleGuardWithADelayedWorkerCall' ;;
   esac
   echo "E2E_JOB=${E2E_JOB:-} run=$run E2E_REPEAT=${E2E_REPEAT:-}"

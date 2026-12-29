@@ -125,14 +125,14 @@ func acceptGated(ln *net.TCPListener) {
 	}
 }
 
-// watchRestore logs a wall-clock jump, which is how the process sees that
+// watchRestore logs a wall-clock jump of more than 150ms in a 10ms tick, which is how the process sees that
 // it was restored, and with autoReopen opens the gate at once.
 func watchRestore() {
 	prev := time.Now().Round(0)
 	for {
 		time.Sleep(10 * time.Millisecond)
 		now := time.Now().Round(0)
-		if gap := now.Sub(prev); gap > time.Second {
+		if gap := now.Sub(prev); gap > 150*time.Millisecond {
 			gateLog(gateEvent{Kind: "restored", Err: fmt.Sprintf("wall-clock jump %v", gap.Round(time.Millisecond))})
 			if autoReopen.Load() {
 				openGate()

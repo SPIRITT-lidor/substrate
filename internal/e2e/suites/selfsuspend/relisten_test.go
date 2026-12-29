@@ -190,8 +190,8 @@ func (e *env) relistenRun(t *testing.T, variant, arm, cname, hold string, i int)
 	for _, ev := range afterWake.Events {
 		afterKinds = append(afterKinds, ev.Kind)
 	}
-	t.Logf("RESULT relisten %s %s run %d: X=%s n1=%s n2=%s cold=%s | before suspend events=%v | suspend answer=%v states=%v suspended after %v, old at SUSPENDED=%s | wake by %s states=%v repeat->RUNNING %v, repeat at RUNNING=%s, events at wake=%v | order=%v accepts=%d | relisten: %s | probe->repeat run %s | old conn got: %s | repeat got: %s",
-		variant, cname, i, id, n1, n2, proof, beforeKinds, r.Codes, seen, tSuspended, atSuspended, wokeBy, wseen, toRunning, repAtRunning, afterKinds, order, accepts, relistenMsg, probeToRepeat, oldRes, repRes)
+	t.Logf("RESULT relisten %s %s run %d: X=%s n1=%s n2=%s cold=%s | PUT suspend at %s, repeat sent at %s | before suspend events=%v | suspend answer=%v states=%v suspended after %v, old at SUSPENDED=%s | wake by %s states=%v repeat->RUNNING %v, repeat at RUNNING=%s, events at wake=%v | order=%v accepts=%d | relisten: %s | probe->repeat run %s | old conn got: %s | repeat got: %s",
+		variant, cname, i, id, n1, n2, proof, tSusp.UTC().Format(time.RFC3339Nano), tRep.UTC().Format(time.RFC3339Nano), beforeKinds, r.Codes, seen, tSuspended, atSuspended, wokeBy, wseen, toRunning, repAtRunning, afterKinds, order, accepts, relistenMsg, probeToRepeat, oldRes, repRes)
 	t.Logf("SUMMARY %s %s run %d: xRan=%d oldRan=%d repeatRan=%d oldBeforeProbe=%v repeatLost=%v wokeBy=%q toRunning=%v probeToRepeat=%s relisten=%q repeatGot=%q",
 		variant, cname, i, ranX, ranOld, ranRep, oldBeforeProbe, repeatLost, wokeBy, toRunning, probeToRepeat, relistenMsg, repRes)
 }

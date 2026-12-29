@@ -29,7 +29,7 @@ kind-e2e-gvisor:
   # #7788 sandbox: one kind cluster per selection, in parallel.
   parallel:
     matrix:
-      - E2E_JOB: [relisten]
+      - E2E_JOB: [keepaccept]
 
 kind-upgrade-e2e-gvisor:
   extends: .kind-e2e
