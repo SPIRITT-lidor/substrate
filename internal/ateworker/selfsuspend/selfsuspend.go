@@ -33,9 +33,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
 
@@ -164,8 +166,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !started {
 		return
 	}
+	// SANDBOX HOOK (#7788 sandbox only, never in the patch): delay the worker's
+	// call by X-Sandbox-Delay-Seconds, to test the stale guard downstream.
+	var delay time.Duration
+	if v := r.Header.Get("X-Sandbox-Delay-Seconds"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 120 {
+			delay = time.Duration(n) * time.Second
+		}
+	}
 	h.calls.start(func(ctx context.Context) {
 		defer h.inFlight.Store(false)
+		if delay > 0 {
+			slog.InfoContext(ctx, "SANDBOX HOOK: delaying the self-suspend request", slog.String("actorUID", h.actorUID), slog.Duration("delay", delay))
+			time.Sleep(delay)
+		}
 		if err := h.request(ctx, activationUID, mode); err != nil {
 			slog.WarnContext(ctx, "Self-suspend request failed",
 				slog.String("actorUID", h.actorUID),

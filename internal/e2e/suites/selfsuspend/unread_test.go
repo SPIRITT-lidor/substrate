@@ -143,6 +143,14 @@ func TestUnreadRequestAcrossSelfSuspend(t *testing.T) {
 			for i := 1; i <= runs; i++ {
 				e.unreadRun(t, ref, tc.name, tc.hold, i)
 			}
+			// The first run on each actor differed: repeat with a freshly
+			// booted actor per run.
+			for i := 1; i <= runs; i++ {
+				fresh := e.create(t, fmt.Sprintf("unread-%s-fresh-%d", tc.name[:1], i))
+				e.resume(t, fresh)
+				e.unreadRun(t, fresh, tc.name+"-fresh", tc.hold, i)
+				_, _ = e.clients.SubstrateAPI.DeleteActor(e.ctx, &ateapi.DeleteActorRequest{Actor: fresh})
+			}
 		})
 	}
 }
@@ -154,7 +162,7 @@ func (e *env) unreadRun(t *testing.T, ref *ateapi.ObjectRef, cname, hold string,
 	}
 	e.gate(t, ref, "accept=1&read=1&reset=1")
 	e.gate(t, ref, hold)
-	id := fmt.Sprintf("X-%s-%d", cname[:1], i)
+	id := fmt.Sprintf("X-%s-%d", cname, i)
 	n1, n2 := nonce(), nonce()
 	old, err := e.send(t, ref, id, n1)
 	if err != nil {

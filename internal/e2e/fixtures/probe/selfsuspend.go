@@ -90,6 +90,9 @@ func selfSuspend(w http.ResponseWriter, r *http.Request) {
 		if h := q.Get("host"); h != "" {
 			req.Host = h
 		}
+		if d := q.Get("delay"); d != "" {
+			req.Header.Set("X-Sandbox-Delay-Seconds", d)
+		}
 		if act != "none" && act != "" {
 			req.Header.Set("Activation-Id", act)
 		}
