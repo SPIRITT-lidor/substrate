@@ -73,11 +73,41 @@ if [[ "$lane" == stock ]]; then
   export ATE_INSTALL_E2E_TUNING=true E2E_EGRESS_UPSTREAM_CA_BUNDLE_CONFIGMAP=e2e-egress-roots E2E_PARALLELISM=8
   export E2E_JUNIT_FILE="$ARTIFACTS/e2e-gvisor.xml"
   phase cluster hack/create-kind-cluster.sh
+  # #7788 sandbox, item 3: the restore gets -allow-connected-on-save too (start has it).
+  if [[ "${E2E_JOB:-}" == flag-* ]]; then
+    perl -0pi -e 's/("restore": \{\s*"globalFlags": \[\s*"--cpu-num-from-quota")/$1, "-allow-connected-on-save"/' cmd/ateworker-gvisor/kodata/internal_flags.json
+    cat cmd/ateworker-gvisor/kodata/internal_flags.json
+    grep -c allow-connected-on-save cmd/ateworker-gvisor/kodata/internal_flags.json | grep -qx 2
+  fi
   phase control-plane go run ./cmd/ate-setup --kind deploy ate-system
   phase csi-nfs go run ./cmd/ate-setup --kind setup csi nfs
   phase demos bash -euc 'go run ./cmd/ate-setup --kind deploy demo counter; go run ./cmd/ate-setup --kind deploy demo egress'
   phase egress-tls hack/setup-e2e-egress-tls-kind.sh
   phase egress-ca-bundle hack/setup-e2e-egress-ca-bundle-kind.sh
+  # #7788 sandbox, item 4: components from the tree without the self-suspend patch.
+  if [[ "${E2E_JOB:-}" == skew-* ]]; then
+    base=5cdcafc5
+    git config --global --add safe.directory "*"
+    git cat-file -e "$base^{commit}" 2>/dev/null || git fetch -q --depth 100 origin
+    git worktree add -q /tmp/base "$base"
+    git -C /tmp/base log --oneline -1
+    export E2E_SKEW="${E2E_JOB#skew-}"
+    case "$E2E_JOB" in
+      skew-old-atelet|skew-old-worker-atelet) phase skew-atelet bash -euc 'cd /tmp/base && go run ./cmd/ate-setup --kind deploy atelet' ;;
+    esac
+    case "$E2E_JOB" in
+      skew-old-ateapi) phase skew-ateapi bash -euc 'cd /tmp/base && go run ./cmd/ate-setup --kind deploy apiserver' ;;
+    esac
+    case "$E2E_JOB" in
+      skew-old-worker|skew-old-worker-atelet)
+        # The suite builds the worker image (ko://) from this tree: put the unpatched worker here.
+        git checkout "$base" -- cmd/ateworker-gvisor internal/ateworker internal/wakeupprobe
+        git status --short | head -40 ;;
+    esac
+    kubectl --context kind-kind -n ate-system rollout status deploy/ate-api-server --timeout=5m || true
+    kubectl --context kind-kind -n ate-system rollout status ds/atelet --timeout=5m || true
+    kubectl --context kind-kind -n ate-system get pods -o wide
+  fi
   suite_rc=0
   # #7788 sandbox: E2E_JOB picks the tests of this matrix job.
   case "${E2E_JOB:-}" in
@@ -88,6 +118,9 @@ if [[ "$lane" == stock ]]; then
     evict-sync) run='^TestSelfSuspendAndEviction$/^sigterm-during-sync-self-suspend$'; export E2E_REPEAT=10 ;;
     evict-at-sigterm) run='^TestSelfSuspendAndEviction$/^actor-self-suspends-at-sigterm$'; export E2E_REPEAT=10 ;;
     evict-before-call) run='^TestSelfSuspendAndEviction$/^sigterm-before-the-worker-call$'; export E2E_REPEAT=10 ;;
+    flag-cold-async) run='^TestUnreadColdAsync$'; export E2E_REPEAT=5 ;;
+    flag-golden-async) run='^TestUnreadGoldenAsync$'; export E2E_REPEAT=5 ;;
+    skew-*) run='^TestSkew$' ;;
     *) run='TestSelfSuspendAndEviction|TestStaleGuardWithADelayedWorkerCall' ;;
   esac
   echo "E2E_JOB=${E2E_JOB:-} run=$run E2E_REPEAT=${E2E_REPEAT:-}"

@@ -29,7 +29,7 @@ kind-e2e-gvisor:
   # #7788 sandbox: one kind cluster per selection, in parallel.
   parallel:
     matrix:
-      - E2E_JOB: [golden-async, golden-sync, cold-sync, cold-async, evict-sync, evict-at-sigterm, evict-before-call]
+      - E2E_JOB: [flag-cold-async, flag-golden-async, skew-old-atelet, skew-old-ateapi, skew-old-worker, skew-old-worker-atelet]
 
 kind-upgrade-e2e-gvisor:
   extends: .kind-e2e
