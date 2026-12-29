@@ -16,6 +16,7 @@ package selfsuspend
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -93,14 +94,26 @@ func TestSelfSuspendAndEviction(t *testing.T) {
 		{"sigterm-before-the-worker-call", "ignore", "mode=sync&delay=3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ref := e.create(t, "evict-"+strings.SplitN(tc.name, "-", 2)[0]+"-"+tc.arm)
+			for i := 1; i <= repeats(1); i++ {
+				e.evictOnce(t, tc.name, tc.arm, tc.query, i)
+			}
+		})
+	}
+}
+
+func (e *env) evictOnce(t *testing.T, name, arm, query string, i int) {
+	tc := struct{ name, arm, query string }{name, arm, query}
+	{
+		{
+			ref := e.create(t, fmt.Sprintf("evict-%s-%s-%d", strings.SplitN(tc.name, "-", 2)[0], tc.arm, i))
 			a := e.resume(t, ref)
 			w := a.GetStatus().GetWorkerAssignment()
 			uid := a.GetMetadata().GetUid()
 			e.info(t, ref) // the probe has seen its activation
 			if tc.arm != "" {
 				if code, err := e.call(ref, "/onsigterm?mode="+tc.arm, nil); err != nil || code != http.StatusOK {
-					t.Fatalf("arming SIGTERM: %d %v", code, err)
+					t.Errorf("RESULT eviction %s run %d: arming SIGTERM: %d %v", tc.name, i, code, err)
+					return
 				}
 			}
 			lt := e.tailWorker(w)
@@ -116,19 +129,20 @@ func TestSelfSuspendAndEviction(t *testing.T) {
 			}
 			tDel := time.Now()
 			got, seen, ok := e.waitState(t, ref, 5*time.Minute, ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_CRASHED)
-			t.Logf("RESULT eviction %s: pod=%s answer=%v err=%v delete at +%v states=%v final=%v terminal=%v after %v snapshot=%s crash=%v",
-				tc.name, w.GetWorkerPod(), r.Codes, err, tDel.Sub(start).Round(10*time.Millisecond), seen, got.GetStatus().GetState(), ok,
+			t.Logf("RESULT eviction %s run %d: pod=%s answer=%v err=%v delete at +%v states=%v final=%v terminal=%v after %v snapshot=%s crash=%v",
+				tc.name, i, w.GetWorkerPod(), r.Codes, err, tDel.Sub(start).Round(10*time.Millisecond), seen, got.GetStatus().GetState(), ok,
 				time.Since(start).Round(time.Second), lastSnapshot(got), got.GetStatus().GetCrash())
 			for _, l := range lt.lines(t, uid) {
-				t.Logf("RESULT eviction %s worker log: %s", tc.name, l)
+				t.Logf("RESULT eviction %s run %d worker log: %s", tc.name, i, l)
 			}
 			if got.GetStatus().GetState() == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
 				time.Sleep(15 * time.Second)
 				b := e.resume(t, ref)
 				info, ierr := e.call(ref, "/activation", nil)
-				t.Logf("RESULT eviction %s resume: state=%v pod=%s (first %s) call=%d %v", tc.name, b.GetStatus().GetState(), b.GetStatus().GetWorkerAssignment().GetWorkerPod(), w.GetWorkerPod(), info, ierr)
+				_, _ = e2e.RetryAborted(t, e.ctx, e.clients.SubstrateAPI.SuspendActor, &ateapi.SuspendActorRequest{Actor: ref})
+				t.Logf("RESULT eviction %s run %d resume: state=%v pod=%s (first %s) call=%d %v", tc.name, i, b.GetStatus().GetState(), b.GetStatus().GetWorkerAssignment().GetWorkerPod(), w.GetWorkerPod(), info, ierr)
 			}
-		})
+		}
 	}
 }
 

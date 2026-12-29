@@ -30,6 +30,7 @@ phase tools bash -euc '
 '
 # #7788 sandbox: the Linux netns unit tests need root with CAP_SYS_ADMIN, which this job has.
 # shellcheck disable=SC2016
+if [[ -n "${E2E_NETNS:-}" ]]; then
 phase netns-unit bash -uc '
   id; grep CapEff /proc/self/status; (unshare -n true && echo "unshare -n works") || echo "unshare -n fails"
   go test -count=1 -v ./internal/ateworker/actornet/ ./internal/ateworker/selfsuspend/ ./cmd/ateworker-gvisor/ > "$ARTIFACTS/netns-unit.log" 2>&1; echo "go test rc=$?"
@@ -39,6 +40,7 @@ phase netns-unit bash -uc '
   echo "pass=$(grep -c -- "--- PASS" "$ARTIFACTS/netns-unit.log") fail=$(grep -c -- "--- FAIL" "$ARTIFACTS/netns-unit.log") skip=$(grep -c -- "--- SKIP" "$ARTIFACTS/netns-unit.log")"
   true
 '
+fi
 # #7788 sandbox: stop after the netns unit tests when asked.
 if [[ -e ci/NETNS_ONLY ]]; then exit 0; fi
 # shellcheck disable=SC2016
@@ -77,7 +79,19 @@ if [[ "$lane" == stock ]]; then
   phase egress-tls hack/setup-e2e-egress-tls-kind.sh
   phase egress-ca-bundle hack/setup-e2e-egress-ca-bundle-kind.sh
   suite_rc=0
-  phase suite hack/run-e2e-kind.sh ./internal/e2e/suites/selfsuspend/... -v -timeout 34m -run 'TestSelfSuspendAndEviction|TestStaleGuardWithADelayedWorkerCall' -args --no-color --preview="$ATE_PREVIEW" || suite_rc=$?
+  # #7788 sandbox: E2E_JOB picks the tests of this matrix job.
+  case "${E2E_JOB:-}" in
+    golden-async) run='^TestUnreadGoldenAsync$' ;;
+    golden-sync) run='^TestUnreadGoldenSync$' ;;
+    cold-sync) run='^TestUnreadColdSync$' ;;
+    cold-async) run='^TestUnreadColdAsync$' ;;
+    evict-sync) run='^TestSelfSuspendAndEviction$/^sigterm-during-sync-self-suspend$'; export E2E_REPEAT=10 ;;
+    evict-at-sigterm) run='^TestSelfSuspendAndEviction$/^actor-self-suspends-at-sigterm$'; export E2E_REPEAT=10 ;;
+    evict-before-call) run='^TestSelfSuspendAndEviction$/^sigterm-before-the-worker-call$'; export E2E_REPEAT=10 ;;
+    *) run='TestSelfSuspendAndEviction|TestStaleGuardWithADelayedWorkerCall' ;;
+  esac
+  echo "E2E_JOB=${E2E_JOB:-} run=$run E2E_REPEAT=${E2E_REPEAT:-}"
+  phase suite hack/run-e2e-kind.sh ./internal/e2e/suites/selfsuspend/... -v -timeout 30m -run "$run" -args --no-color --preview="$ATE_PREVIEW" || suite_rc=$?
 else
   export ATE_RECORD_DIR="$PWD/ate-records" E2E_ATE_SETUP_CONFIG="$PWD/new.yaml" E2E_ALLOW_CONTROLLER_POOL_ROLL=1
   export E2E_JUNIT_FILE="$ARTIFACTS/e2e-upgrade-rc1-gvisor.xml"

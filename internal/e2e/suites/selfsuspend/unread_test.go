@@ -141,21 +141,21 @@ func TestUnreadRequestAcrossSelfSuspend(t *testing.T) {
 			ref := e.create(t, "unread-"+tc.name[:1])
 			e.resume(t, ref)
 			for i := 1; i <= runs; i++ {
-				e.unreadRun(t, ref, tc.name, tc.hold, i)
+				e.unreadRun(t, ref, tc.name, tc.hold, "async", i)
 			}
 			// The first run on each actor differed: repeat with a freshly
 			// booted actor per run.
 			for i := 1; i <= runs; i++ {
 				fresh := e.create(t, fmt.Sprintf("unread-%s-fresh-%d", tc.name[:1], i))
 				e.resume(t, fresh)
-				e.unreadRun(t, fresh, tc.name+"-fresh", tc.hold, i)
+				e.unreadRun(t, fresh, tc.name+"-fresh", tc.hold, "async", i)
 				_, _ = e.clients.SubstrateAPI.DeleteActor(e.ctx, &ateapi.DeleteActorRequest{Actor: fresh})
 			}
 		})
 	}
 }
 
-func (e *env) unreadRun(t *testing.T, ref *ateapi.ObjectRef, cname, hold string, i int) {
+func (e *env) unreadRun(t *testing.T, ref *ateapi.ObjectRef, cname, hold, mode string, i int) {
 	t.Helper()
 	if s := e.get(t, ref).GetStatus().GetState(); s != ateapi.ActorState_ACTOR_STATE_RUNNING {
 		e.resume(t, ref)
@@ -175,7 +175,7 @@ func (e *env) unreadRun(t *testing.T, ref *ateapi.ObjectRef, cname, hold string,
 	beforeSusp := old.peek()
 
 	tSusp := time.Now()
-	r, serr := e.selfSuspend(t, ref, "mode=async")
+	r, serr := e.selfSuspend(t, ref, "mode="+mode)
 	got, seen, _ := e.waitState(t, ref, 3*time.Minute, ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_CRASHED)
 	tSuspended := time.Since(tSusp).Round(100 * time.Millisecond)
 	atSuspended := old.peek()

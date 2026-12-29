@@ -26,6 +26,10 @@ kind-e2e-gvisor:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
   variables:
     E2E_LANE: stock
+  # #7788 sandbox: one kind cluster per selection, in parallel.
+  parallel:
+    matrix:
+      - E2E_JOB: [golden-async, golden-sync, cold-sync, cold-async, evict-sync, evict-at-sigterm, evict-before-call]
 
 kind-upgrade-e2e-gvisor:
   extends: .kind-e2e
