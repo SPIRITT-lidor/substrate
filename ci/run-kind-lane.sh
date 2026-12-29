@@ -39,6 +39,8 @@ phase netns-unit bash -uc '
   echo "pass=$(grep -c -- "--- PASS" "$ARTIFACTS/netns-unit.log") fail=$(grep -c -- "--- FAIL" "$ARTIFACTS/netns-unit.log") skip=$(grep -c -- "--- SKIP" "$ARTIFACTS/netns-unit.log")"
   true
 '
+# #7788 sandbox: stop after the netns unit tests when asked.
+if [[ -e ci/NETNS_ONLY ]]; then exit 0; fi
 # shellcheck disable=SC2016
 phase nfs bash -euc '
   if ! grep -qw nfsd /proc/filesystems; then

@@ -17,10 +17,12 @@
 package actornet
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,15 +30,28 @@ import (
 	"go.ate.dev/substrate/internal/roottest"
 )
 
-// getControl GETs the control endpoint from inside the actor's namespace.
+// getControl GETs the control endpoint from inside the actor's namespace. It
+// dials on the thread netns.Do switched: http.Transport dials on a goroutine of
+// its own, which would leave the namespace.
 func getControl(ctx context.Context, n *SandboxNetwork) (string, error) {
 	var body string
 	err := netns.Do(ctx, n.RuntimeNetNS, func(context.Context) error {
-		client := &http.Client{
-			Timeout:   3 * time.Second,
-			Transport: &http.Transport{DialContext: (&net.Dialer{}).DialContext, DisableKeepAlives: true},
+		c, err := net.DialTimeout("tcp", strings.TrimPrefix(ControlEndpoint, "http://"), 3*time.Second)
+		if err != nil {
+			return err
 		}
-		resp, err := client.Get(ControlEndpoint + "/whoami")
+		defer c.Close()
+		if err := c.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			return err
+		}
+		req, err := http.NewRequest(http.MethodGet, ControlEndpoint+"/whoami", nil)
+		if err != nil {
+			return err
+		}
+		if err := req.Write(c); err != nil {
+			return err
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(c), req)
 		if err != nil {
 			return err
 		}
