@@ -102,6 +102,7 @@ if [[ "$lane" == stock ]]; then
       skew-old-worker|skew-old-worker-atelet)
         # The suite builds the worker image (ko://) from this tree: put the unpatched worker here.
         git checkout "$base" -- cmd/ateworker-gvisor internal/ateworker internal/wakeupprobe
+        git diff --name-only --diff-filter=A "$base" HEAD -- cmd/ateworker-gvisor internal/ateworker internal/wakeupprobe | xargs -r git rm -q -f
         git status --short | head -40 ;;
     esac
     kubectl --context kind-kind -n ate-system rollout status deploy/ate-api-server --timeout=5m || true

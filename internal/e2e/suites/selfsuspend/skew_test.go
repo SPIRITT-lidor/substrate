@@ -17,8 +17,12 @@ package selfsuspend
 import (
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/e2e"
@@ -58,5 +62,42 @@ func TestSkew(t *testing.T) {
 	t.Logf("RESULT skew %s API suspend/resume: suspend err=%v states=%v final=%v; resume state=%v; GET /activation=%d %v", skew, serr, seen, got.GetStatus().GetState(), b.GetStatus().GetState(), code, cerr)
 	if code != http.StatusOK {
 		t.Errorf("actor not serving after API suspend/resume: %d %v", code, cerr)
+	}
+	e.skewLogs(t, a)
+}
+
+// skewLogs prints the worker's and ate-api's log lines about the actor's
+// self-suspend requests.
+func (e *env) skewLogs(t *testing.T, a *ateapi.Actor) {
+	t.Helper()
+	uid := a.GetMetadata().GetUid()
+	w := a.GetStatus().GetWorkerAssignment()
+	dump := func(who, ns, pod, container string) {
+		raw, err := e.clients.K8s.CoreV1().Pods(ns).GetLogs(pod, &corev1.PodLogOptions{Container: container}).DoRaw(e.ctx)
+		if err != nil {
+			t.Logf("RESULT skew log %s %s: %v", who, pod, err)
+			return
+		}
+		n := 0
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			l := strings.ToLower(line)
+			if strings.Contains(line, uid) && (strings.Contains(l, "suspend") || strings.Contains(l, "endpoint") || strings.Contains(l, "rror")) && n < 30 {
+				n++
+				t.Logf("RESULT skew log %s: %.500s", who, line)
+			}
+		}
+	}
+	dump("worker", w.GetWorkerNamespace(), w.GetWorkerPod(), "worker")
+	pods, err := e.clients.K8s.CoreV1().Pods("ate-system").List(e.ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	for _, p := range pods.Items {
+		switch {
+		case strings.HasPrefix(p.Name, "ate-api"):
+			dump("ate-api", p.Namespace, p.Name, p.Spec.Containers[0].Name)
+		case strings.HasPrefix(p.Name, "atelet") && p.Spec.NodeName == a.GetStatus().GetWorkerAssignment().GetNodeName():
+			dump("atelet", p.Namespace, p.Name, "atelet")
+		}
 	}
 }
